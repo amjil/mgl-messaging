@@ -12,6 +12,7 @@ import (
 
 	"mgl-messaging/internal/authorization"
 	"mgl-messaging/internal/model"
+	"mgl-messaging/internal/storageclient"
 )
 
 var (
@@ -19,6 +20,8 @@ var (
 	ErrNotFound            = errors.New("not found")
 	ErrInvalidInput        = errors.New("invalid input")
 	ErrRecallWindowExpired = errors.New("recall time window expired")
+	ErrInvalidAttachment   = errors.New("invalid or unauthorized attachment")
+	ErrStorageUnavailable  = errors.New("storage service unavailable")
 )
 
 // Dispatcher decouples message persistence from WebSocket delivery.
@@ -31,19 +34,40 @@ type Authorizer interface {
 	Verify(ctx context.Context, p model.Principal, in authorization.CheckInput) error
 }
 
-type Service struct {
-	db           *pgxpool.Pool
-	dispatcher   Dispatcher
-	authz        Authorizer
-	recallWindow time.Duration
+type AttachmentGrant struct {
+	AttachmentID uuid.UUID `json:"attachment_id"`
+	ObjectID     uuid.UUID `json:"object_id"`
+	ResourceType string    `json:"resource_type"`
+	Variant      string    `json:"variant,omitempty"`
+	URL          string    `json:"url"`
+	Token        string    `json:"token"`
+	ExpiresAt    time.Time `json:"expires_at"`
 }
 
-func NewService(db *pgxpool.Pool, dispatcher Dispatcher, authz Authorizer, recallWindow time.Duration) *Service {
+type Service struct {
+	db            *pgxpool.Pool
+	dispatcher    Dispatcher
+	authz         Authorizer
+	recallWindow  time.Duration
+	storageClient storageclient.Client
+	grantSigner   *storageclient.GrantSigner
+}
+
+func NewService(
+	db *pgxpool.Pool,
+	dispatcher Dispatcher,
+	authz Authorizer,
+	recallWindow time.Duration,
+	storageClient storageclient.Client,
+	grantSigner *storageclient.GrantSigner,
+) *Service {
 	return &Service{
-		db:           db,
-		dispatcher:   dispatcher,
-		authz:        authz,
-		recallWindow: recallWindow,
+		db:            db,
+		dispatcher:    dispatcher,
+		authz:         authz,
+		recallWindow:  recallWindow,
+		storageClient: storageClient,
+		grantSigner:   grantSigner,
 	}
 }
 
@@ -68,6 +92,55 @@ func (s *Service) Send(ctx context.Context, p model.Principal, in SendInput) (*m
 	}
 	if len(in.Content) == 0 {
 		in.Content = json.RawMessage(`{}`)
+	}
+
+	// Pre-transaction read-only membership check and storage verification
+	// to avoid holding the conversation FOR UPDATE lock during network I/O.
+	var verifiedMeta map[uuid.UUID]storageclient.VerifiedMeta
+	if len(in.Attachments) > 0 {
+		if _, err := s.ensureAccess(ctx, p, in.ConversationID); err != nil {
+			return nil, err
+		}
+
+		// Fast-path idempotency check before calling mgl-storage.
+		if existing, found, err := s.findByClientMessageID(ctx, p.UserID, in.ClientMessageID); err != nil {
+			return nil, err
+		} else if found {
+			if existing.ConversationID != in.ConversationID {
+				return nil, ErrInvalidInput
+			}
+			return existing, nil
+		}
+
+		if s.storageClient == nil {
+			return nil, ErrStorageUnavailable
+		}
+
+		verifyItems := make([]storageclient.VerifyItem, 0, len(in.Attachments))
+		for _, att := range in.Attachments {
+			if att.StorageFileID == uuid.Nil {
+				return nil, ErrInvalidAttachment
+			}
+			resType, err := storageclient.MapAttachmentType(att.AttachmentType)
+			if err != nil {
+				return nil, ErrInvalidAttachment
+			}
+			verifyItems = append(verifyItems, storageclient.VerifyItem{
+				ResourceType: resType,
+				ObjectID:     att.StorageFileID,
+			})
+		}
+
+		verifyCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		var err error
+		verifiedMeta, err = s.storageClient.VerifyOwnership(verifyCtx, p.UserID, p.AppKey, verifyItems)
+		cancel()
+		if err != nil {
+			if errors.Is(err, storageclient.ErrInvalidAttachment) {
+				return nil, ErrInvalidAttachment
+			}
+			return nil, ErrStorageUnavailable
+		}
 	}
 
 	tx, err := s.db.Begin(ctx)
@@ -206,12 +279,15 @@ func (s *Service) Send(ctx context.Context, p model.Principal, in SendInput) (*m
 
 	for _, att := range in.Attachments {
 		if att.StorageFileID == uuid.Nil {
-			continue
+			return nil, ErrInvalidAttachment
 		}
-		meta := att.Metadata
-		if len(meta) == 0 {
-			meta = json.RawMessage(`{}`)
+		var authoritative map[string]any
+		if verifiedMeta != nil {
+			if vm, ok := verifiedMeta[att.StorageFileID]; ok {
+				authoritative = vm.Metadata
+			}
 		}
+		meta := mergeAttachmentMetadata(att.Metadata, authoritative)
 		attID := uuid.New()
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO message_attachments (attachment_id, message_id, storage_file_id, attachment_type, metadata)
@@ -610,6 +686,127 @@ func (s *Service) updateCursor(ctx context.Context, p model.Principal, convID uu
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+func (s *Service) IssueAttachmentGrant(
+	ctx context.Context,
+	p model.Principal,
+	messageID, attachmentID uuid.UUID,
+	variant string,
+) (*AttachmentGrant, error) {
+	if s.grantSigner == nil || !s.grantSigner.Enabled() {
+		return nil, ErrStorageUnavailable
+	}
+
+	var (
+		storageFileID  uuid.UUID
+		attachmentType string
+		appScope       string
+		sharingPolicy  string
+	)
+	err := s.db.QueryRow(ctx, `
+		SELECT ma.storage_file_id, ma.attachment_type, c.app_scope, c.sharing_policy
+		FROM message_attachments ma
+		JOIN messages m ON m.message_id = ma.message_id
+		JOIN conversations c ON c.conversation_id = m.conversation_id
+		JOIN conversation_members cm ON cm.conversation_id = c.conversation_id
+		WHERE ma.attachment_id = $1
+		  AND ma.message_id = $2
+		  AND m.deleted_at IS NULL
+		  AND c.archived_at IS NULL
+		  AND cm.user_id = $3
+		  AND cm.left_at IS NULL
+	`, attachmentID, messageID, p.UserID).Scan(&storageFileID, &attachmentType, &appScope, &sharingPolicy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if appScope != p.AppKey && sharingPolicy != "shared" {
+		return nil, ErrForbidden
+	}
+
+	resType, err := storageclient.MapAttachmentType(attachmentType)
+	if err != nil {
+		return nil, ErrInvalidAttachment
+	}
+
+	if resType == storageclient.ResourceImage {
+		if variant == "" {
+			variant = "medium"
+		}
+		if variant != "medium" && variant != "thumbnail" {
+			return nil, ErrInvalidInput
+		}
+	} else {
+		variant = ""
+	}
+
+	token, exp, err := s.grantSigner.Sign(resType, storageFileID, p.UserID)
+	if err != nil {
+		return nil, ErrStorageUnavailable
+	}
+	signedURL, err := s.grantSigner.BuildURL(resType, storageFileID, variant, token)
+	if err != nil {
+		return nil, ErrInvalidInput
+	}
+
+	return &AttachmentGrant{
+		AttachmentID: attachmentID,
+		ObjectID:     storageFileID,
+		ResourceType: string(resType),
+		Variant:      variant,
+		URL:          signedURL,
+		Token:        token,
+		ExpiresAt:    exp,
+	}, nil
+}
+
+func mergeAttachmentMetadata(clientRaw json.RawMessage, authoritative map[string]any) json.RawMessage {
+	merged := make(map[string]any)
+	if len(clientRaw) > 0 {
+		_ = json.Unmarshal(clientRaw, &merged)
+	}
+	for k, v := range authoritative {
+		merged[k] = v
+	}
+	out, err := json.Marshal(merged)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return out
+}
+
+func (s *Service) findByClientMessageID(ctx context.Context, senderID uuid.UUID, clientMessageID string) (*model.Message, bool, error) {
+	var existing model.Message
+	err := s.db.QueryRow(ctx, `
+		SELECT message_id, conversation_id, sequence, sender_id, client_message_id,
+		       message_type, content, reply_to, created_at, edited_at, deleted_at
+		FROM messages
+		WHERE sender_id = $1 AND client_message_id = $2
+	`, senderID, clientMessageID).Scan(
+		&existing.MessageID, &existing.ConversationID, &existing.Sequence,
+		&existing.SenderID, &existing.ClientMessageID, &existing.MessageType,
+		&existing.Content, &existing.ReplyTo, &existing.CreatedAt,
+		&existing.EditedAt, &existing.DeletedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	existing.Attachments = []model.Attachment{}
+	if existing.DeletedAt != nil {
+		existing.Content = json.RawMessage(`{}`)
+	} else if attMap, attErr := s.loadAttachments(ctx, []uuid.UUID{existing.MessageID}); attErr == nil {
+		if atts, ok := attMap[existing.MessageID]; ok {
+			existing.Attachments = atts
+		}
+	}
+	return &existing, true, nil
 }
 
 func (s *Service) ensureAccess(ctx context.Context, p model.Principal, convID uuid.UUID) (string, error) {

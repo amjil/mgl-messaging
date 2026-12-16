@@ -32,6 +32,12 @@ type Config struct {
 	AuthzSecrets        map[string]string
 	AuthzRequired       bool
 	AuthzMaxTTL         time.Duration
+	StorageInternalURL  string
+	StoragePublicURL    string
+	StorageServiceName  string
+	StorageServiceToken string
+	StorageGrantSecret  string
+	StorageGrantTTL     time.Duration
 }
 
 func Load() Config {
@@ -60,6 +66,12 @@ func Load() Config {
 		AuthzSecrets:        getEnvMap("APP_AUTHZ_SECRETS"),
 		AuthzRequired:       getEnvBool("AUTHZ_REQUIRED", false),
 		AuthzMaxTTL:         getEnvDuration("AUTHZ_MAX_TTL", 15*time.Minute),
+		StorageInternalURL:  strings.TrimRight(os.Getenv("MGL_STORAGE_INTERNAL_URL"), "/"),
+		StoragePublicURL:    strings.TrimRight(os.Getenv("MGL_STORAGE_PUBLIC_URL"), "/"),
+		StorageServiceName:  getEnv("MGL_STORAGE_SERVICE_NAME", "mgl-messaging"),
+		StorageServiceToken: strings.TrimSpace(os.Getenv("MGL_STORAGE_SERVICE_TOKEN")),
+		StorageGrantSecret:  strings.TrimSpace(os.Getenv("STORAGE_GRANT_SECRET")),
+		StorageGrantTTL:     getEnvDuration("STORAGE_GRANT_TTL", 120*time.Second),
 	}
 }
 

@@ -102,6 +102,7 @@ func NewRouter(
 
 		r.Patch("/messages/{message_id}", s.handleEditMessage)
 		r.Delete("/messages/{message_id}", s.handleRecallMessage)
+		r.Post("/messages/{message_id}/attachments/{attachment_id}/grant", s.handleIssueAttachmentGrant)
 
 		r.Get("/users/{user_id}/presence", s.handleGetPresence)
 	})
@@ -490,6 +491,24 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) handleIssueAttachmentGrant(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	msgID, err := uuid.Parse(chi.URLParam(r, "message_id"))
+	attID, err2 := uuid.Parse(chi.URLParam(r, "attachment_id"))
+	if err != nil || err2 != nil {
+		writeErr(w, http.StatusBadRequest, "invalid uuid")
+		return
+	}
+
+	variant := r.URL.Query().Get("variant")
+	grantResp, err := s.msgSvc.IssueAttachmentGrant(r.Context(), p, msgID, attID, variant)
+	if err != nil {
+		handleServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, grantResp)
+}
+
 func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
 	convID, err := uuid.Parse(chi.URLParam(r, "conversation_id"))
@@ -535,10 +554,13 @@ func handleServiceErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, conversation.ErrForbidden),
 		errors.Is(err, message.ErrForbidden),
 		errors.Is(err, message.ErrRecallWindowExpired),
+		errors.Is(err, message.ErrInvalidAttachment),
 		errors.Is(err, authorization.ErrForbidden):
 		writeErr(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, conversation.ErrNotFound), errors.Is(err, message.ErrNotFound):
 		writeErr(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, message.ErrStorageUnavailable):
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		writeErr(w, http.StatusInternalServerError, "internal server error")
 	}

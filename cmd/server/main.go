@@ -19,6 +19,7 @@ import (
 	"mgl-messaging/internal/message"
 	"mgl-messaging/internal/outbox"
 	"mgl-messaging/internal/realtime"
+	"mgl-messaging/internal/storageclient"
 )
 
 func main() {
@@ -63,7 +64,17 @@ func main() {
 	)
 	authzVerifier := authorization.NewVerifier(cfg.AuthzSecrets, cfg.AuthzRequired, cfg.AuthzMaxTTL)
 	convSvc := conversation.NewService(pool, hub, authzVerifier, cfg.MaxGroupMembers)
-	msgSvc := message.NewService(pool, hub, authzVerifier, cfg.RecallWindow)
+
+	var storageCli storageclient.Client
+	if cfg.StorageInternalURL != "" {
+		storageCli = storageclient.NewHTTPClient(storageclient.HTTPClientConfig{
+			BaseURL:      cfg.StorageInternalURL,
+			ServiceName:  cfg.StorageServiceName,
+			ServiceToken: cfg.StorageServiceToken,
+		})
+	}
+	grantSigner := storageclient.NewGrantSigner(cfg.StorageGrantSecret, cfg.StoragePublicURL, cfg.StorageGrantTTL)
+	msgSvc := message.NewService(pool, hub, authzVerifier, cfg.RecallWindow, storageCli, grantSigner)
 	hub.BindMessageService(msgSvc)
 
 	// Start background Outbox publisher.

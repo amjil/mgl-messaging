@@ -11,6 +11,16 @@ export interface Attachment {
   metadata?: Record<string, unknown>;
 }
 
+export interface AttachmentGrant {
+  attachment_id: string;
+  object_id: string;
+  resource_type: 'file' | 'image';
+  variant?: 'medium' | 'thumbnail';
+  url: string;
+  token: string;
+  expires_at: string;
+}
+
 export interface Conversation {
   conversation_id: string;
   app_scope: string;

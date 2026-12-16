@@ -1,4 +1,5 @@
 import type {
+  AttachmentGrant,
   AuthzTokenRequest,
   Conversation,
   ConversationMember,
@@ -575,6 +576,18 @@ export class MessagingClient {
 
   async recallMessage(messageId: string): Promise<void> {
     await this.request<void>('DELETE', `/api/v1/messages/${messageId}`);
+  }
+
+  async getAttachmentGrant(
+    messageId: string,
+    attachmentId: string,
+    variant?: 'medium' | 'thumbnail',
+  ): Promise<AttachmentGrant> {
+    const qs = variant ? `?variant=${encodeURIComponent(variant)}` : '';
+    return this.request<AttachmentGrant>(
+      'POST',
+      `/api/v1/messages/${messageId}/attachments/${attachmentId}/grant${qs}`,
+    );
   }
 
   async markRead(conversationId: string, lastReadSequence: number): Promise<void> {

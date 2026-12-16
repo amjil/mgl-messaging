@@ -1,5 +1,6 @@
 export type {
   Attachment,
+  AttachmentGrant,
   AuthzAction,
   AuthzTokenRequest,
   ConnectionState,
