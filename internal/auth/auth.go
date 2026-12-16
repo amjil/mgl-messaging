@@ -315,6 +315,23 @@ func hashToken(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// InvalidateUser purges all cached introspection entries and pending WS tickets for userID.
+func (a *Authenticator) InvalidateUser(userID uuid.UUID) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	for k, v := range a.cache {
+		if v.UserID == userID {
+			delete(a.cache, k)
+		}
+	}
+	for k, t := range a.tickets {
+		if t.Principal.UserID == userID {
+			delete(a.tickets, k)
+		}
+	}
+}
+
 // IssueWSTicket creates a short-lived, single-use ticket bound to an authenticated Principal.
 func (a *Authenticator) IssueWSTicket(p model.Principal) (string, time.Time, error) {
 	buf := make([]byte, 24)

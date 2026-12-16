@@ -46,6 +46,23 @@ func main() {
 	)
 	outboxStore := busoutbox.NewStore(pool)
 
+	authenticator := auth.NewAuthenticator(pool, auth.AuthenticatorConfig{
+		BaseURL:      cfg.AmjilIDBaseURL,
+		ClientID:     cfg.AmjilIDClientID,
+		ClientSecret: cfg.AmjilIDClientSecret,
+		ClientAppMap: cfg.AmjilIDClientAppMap,
+		CacheTTL:     cfg.AuthCacheTTL,
+		DevMode:      cfg.DevAuthEnabled,
+	})
+	hub := realtime.NewHub(
+		pool,
+		cfg.WSHeartbeat,
+		cfg.WSTimeout,
+		cfg.WSMaxMsgSize,
+		cfg.MaxSendQueue,
+		cfg.MaxConnsPerUser,
+	)
+
 	if cfg.EventBusEnabled {
 		var err error
 		bus, err = busclient.Connect(busconfig.Config{
@@ -74,7 +91,7 @@ func main() {
 			_ = outboxWorker.Run(ctx)
 		}()
 
-		if err := events.RegisterConsumers(ctx, bus, pool, logger); err != nil {
+		if err := events.RegisterConsumers(ctx, bus, pool, hub, authenticator, logger); err != nil {
 			logger.Error("failed to register event bus consumers", "err", err)
 			os.Exit(1)
 		}
@@ -86,22 +103,6 @@ func main() {
 	}
 	eventPub := events.NewOutboxPublisher(outboxStore, notifier)
 
-	authenticator := auth.NewAuthenticator(pool, auth.AuthenticatorConfig{
-		BaseURL:      cfg.AmjilIDBaseURL,
-		ClientID:     cfg.AmjilIDClientID,
-		ClientSecret: cfg.AmjilIDClientSecret,
-		ClientAppMap: cfg.AmjilIDClientAppMap,
-		CacheTTL:     cfg.AuthCacheTTL,
-		DevMode:      cfg.DevAuthEnabled,
-	})
-	hub := realtime.NewHub(
-		pool,
-		cfg.WSHeartbeat,
-		cfg.WSTimeout,
-		cfg.WSMaxMsgSize,
-		cfg.MaxSendQueue,
-		cfg.MaxConnsPerUser,
-	)
 	authzVerifier := authorization.NewVerifier(cfg.AuthzSecrets, cfg.AuthzRequired, cfg.AuthzMaxTTL)
 	convSvc := conversation.NewService(pool, hub, authzVerifier, eventPub, cfg.MaxGroupMembers)
 

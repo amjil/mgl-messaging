@@ -147,6 +147,28 @@ func (h *Hub) unregister(c *Client) {
 	}
 }
 
+// DisconnectUser forcefully closes all active WebSocket connections for userID.
+func (h *Hub) DisconnectUser(userID uuid.UUID, reason string) int {
+	h.mu.RLock()
+	userConns := h.conns[userID]
+	targets := make([]*Client, 0, len(userConns))
+	for _, c := range userConns {
+		targets = append(targets, c)
+	}
+	h.mu.RUnlock()
+
+	if len(targets) == 0 {
+		return 0
+	}
+
+	closeMsg := websocket.FormatCloseMessage(websocket.ClosePolicyViolation, reason)
+	for _, c := range targets {
+		_ = c.ws.WriteControl(websocket.CloseMessage, closeMsg, time.Now().Add(2*time.Second))
+		_ = c.ws.Close()
+	}
+	return len(targets)
+}
+
 // DispatchToUsers delivers realtime frames to all authorized devices of target users.
 func (h *Hub) DispatchToUsers(userIDs []uuid.UUID, appScope, sharingPolicy string, frame model.WSFrame) {
 	raw, err := json.Marshal(frame)
