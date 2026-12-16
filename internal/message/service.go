@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"mgl-messaging/internal/authorization"
 	"mgl-messaging/internal/model"
 )
 
@@ -25,16 +26,23 @@ type Dispatcher interface {
 	DispatchToUsers(userIDs []uuid.UUID, appScope, sharingPolicy string, frame model.WSFrame)
 }
 
+// Authorizer verifies external business-app permissions.
+type Authorizer interface {
+	Verify(ctx context.Context, p model.Principal, in authorization.CheckInput) error
+}
+
 type Service struct {
 	db           *pgxpool.Pool
 	dispatcher   Dispatcher
+	authz        Authorizer
 	recallWindow time.Duration
 }
 
-func NewService(db *pgxpool.Pool, dispatcher Dispatcher, recallWindow time.Duration) *Service {
+func NewService(db *pgxpool.Pool, dispatcher Dispatcher, authz Authorizer, recallWindow time.Duration) *Service {
 	return &Service{
 		db:           db,
 		dispatcher:   dispatcher,
+		authz:        authz,
 		recallWindow: recallWindow,
 	}
 }
@@ -69,14 +77,14 @@ func (s *Service) Send(ctx context.Context, p model.Principal, in SendInput) (*m
 	defer tx.Rollback(ctx)
 
 	// Lock conversation row to serialize sequence allocation safely.
-	var appScope, sharingPolicy string
+	var convType, appScope, sharingPolicy string
 	var lastSeq int64
 	err = tx.QueryRow(ctx, `
-		SELECT app_scope, sharing_policy, last_sequence
+		SELECT conversation_type, app_scope, sharing_policy, last_sequence
 		FROM conversations
 		WHERE conversation_id = $1 AND archived_at IS NULL
 		FOR UPDATE
-	`, in.ConversationID).Scan(&appScope, &sharingPolicy, &lastSeq)
+	`, in.ConversationID).Scan(&convType, &appScope, &sharingPolicy, &lastSeq)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -86,6 +94,25 @@ func (s *Service) Send(ctx context.Context, p model.Principal, in SendInput) (*m
 
 	if appScope != p.AppKey && sharingPolicy != "shared" {
 		return nil, ErrForbidden
+	}
+
+	// Enforce external business policy for direct messages (block/DM rules) and channels (mute/role rules).
+	if s.authz != nil {
+		var action string
+		switch convType {
+		case "channel":
+			action = authorization.ActionChannelSend
+		case "direct":
+			action = authorization.ActionDirectSend
+		}
+		if action != "" {
+			if err := s.authz.Verify(ctx, p, authorization.CheckInput{
+				Action:         action,
+				ConversationID: in.ConversationID,
+			}); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// Verify active membership.
@@ -235,15 +262,23 @@ func (s *Service) Send(ctx context.Context, p model.Principal, in SendInput) (*m
 }
 
 func (s *Service) List(ctx context.Context, p model.Principal, convID uuid.UUID, beforeSeq, afterSeq int64, limit int) ([]model.Message, error) {
-	if err := s.ensureAccess(ctx, p, convID); err != nil {
+	convType, err := s.ensureAccess(ctx, p, convID)
+	if err != nil {
 		return nil, err
+	}
+	if convType == "channel" && s.authz != nil {
+		if err := s.authz.Verify(ctx, p, authorization.CheckInput{
+			Action:         authorization.ActionChannelRead,
+			ConversationID: convID,
+		}); err != nil {
+			return nil, err
+		}
 	}
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
 
 	var rows pgx.Rows
-	var err error
 	switch {
 	case afterSeq > 0:
 		// Catch-up sync after reconnect: ascending order.
@@ -577,27 +612,25 @@ func (s *Service) updateCursor(ctx context.Context, p model.Principal, convID uu
 	return tx.Commit(ctx)
 }
 
-func (s *Service) ensureAccess(ctx context.Context, p model.Principal, convID uuid.UUID) error {
-	var ok bool
+func (s *Service) ensureAccess(ctx context.Context, p model.Principal, convID uuid.UUID) (string, error) {
+	var convType string
 	err := s.db.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1
-			FROM conversations c
-			JOIN conversation_members m ON m.conversation_id = c.conversation_id
-			WHERE c.conversation_id = $1
-			  AND m.user_id = $2
-			  AND m.left_at IS NULL
-			  AND c.archived_at IS NULL
-			  AND (c.app_scope = $3 OR c.sharing_policy = 'shared')
-		)
-	`, convID, p.UserID, p.AppKey).Scan(&ok)
+		SELECT c.conversation_type
+		FROM conversations c
+		JOIN conversation_members m ON m.conversation_id = c.conversation_id
+		WHERE c.conversation_id = $1
+		  AND m.user_id = $2
+		  AND m.left_at IS NULL
+		  AND c.archived_at IS NULL
+		  AND (c.app_scope = $3 OR c.sharing_policy = 'shared')
+	`, convID, p.UserID, p.AppKey).Scan(&convType)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrForbidden
+	}
 	if err != nil {
-		return err
+		return "", err
 	}
-	if !ok {
-		return ErrForbidden
-	}
-	return nil
+	return convType, nil
 }
 
 func (s *Service) activeMemberIDs(ctx context.Context, convID uuid.UUID) ([]uuid.UUID, error) {

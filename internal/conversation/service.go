@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"mgl-messaging/internal/authorization"
 	"mgl-messaging/internal/model"
 )
 
@@ -26,16 +27,23 @@ type Dispatcher interface {
 	DispatchToUsers(userIDs []uuid.UUID, appScope, sharingPolicy string, frame model.WSFrame)
 }
 
+// Authorizer verifies external business-app permissions (e.g. Zangila DM policy, Xamt channel creation).
+type Authorizer interface {
+	Verify(ctx context.Context, p model.Principal, in authorization.CheckInput) error
+}
+
 type Service struct {
 	db              *pgxpool.Pool
 	dispatcher      Dispatcher
+	authz           Authorizer
 	maxGroupMembers int
 }
 
-func NewService(db *pgxpool.Pool, dispatcher Dispatcher, maxGroupMembers int) *Service {
+func NewService(db *pgxpool.Pool, dispatcher Dispatcher, authz Authorizer, maxGroupMembers int) *Service {
 	return &Service{
 		db:              db,
 		dispatcher:      dispatcher,
+		authz:           authz,
 		maxGroupMembers: maxGroupMembers,
 	}
 }
@@ -50,6 +58,15 @@ func (s *Service) GetOrCreateDirect(ctx context.Context, p model.Principal, targ
 	}
 	if sharingPolicy != "shared" && sharingPolicy != "private" {
 		return uuid.Nil, false, ErrInvalidInput
+	}
+
+	if s.authz != nil {
+		if err := s.authz.Verify(ctx, p, authorization.CheckInput{
+			Action:       authorization.ActionDirectCreate,
+			TargetUserID: targetUserID,
+		}); err != nil {
+			return uuid.Nil, false, err
+		}
 	}
 
 	userLow, userHigh := orderUUIDs(p.UserID, targetUserID)
@@ -141,6 +158,13 @@ func (s *Service) CreateGroup(ctx context.Context, p model.Principal, title stri
 }
 
 func (s *Service) CreateChannel(ctx context.Context, p model.Principal, title string, memberIDs []uuid.UUID) (uuid.UUID, error) {
+	if s.authz != nil {
+		if err := s.authz.Verify(ctx, p, authorization.CheckInput{
+			Action: authorization.ActionChannelCreate,
+		}); err != nil {
+			return uuid.Nil, err
+		}
+	}
 	return s.createMultiUserConversation(ctx, p, "channel", title, memberIDs)
 }
 

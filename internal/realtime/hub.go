@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"mgl-messaging/internal/authorization"
 	"mgl-messaging/internal/message"
 	"mgl-messaging/internal/model"
 )
@@ -295,10 +296,14 @@ func (h *Hub) handleInbound(c *Client, raw []byte) {
 			Content         json.RawMessage           `json:"content"`
 			ReplyTo         *uuid.UUID                `json:"reply_to"`
 			Attachments     []message.AttachmentInput `json:"attachments"`
+			AuthzToken      string                    `json:"authz_token"`
 		}
 		if err := json.Unmarshal(env.Data, &req); err != nil {
 			h.sendError(c, "invalid message.send payload", "", true)
 			return
+		}
+		if req.AuthzToken != "" {
+			ctx = authorization.WithToken(ctx, req.AuthzToken)
 		}
 		msg, err := h.msgSvc.Send(ctx, c.Principal, message.SendInput{
 			ConversationID:  req.ConversationID,
@@ -359,5 +364,6 @@ func (h *Hub) sendError(c *Client, msg, clientMessageID string, permanent bool) 
 func isPermanentMessageErr(err error) bool {
 	return errors.Is(err, message.ErrForbidden) ||
 		errors.Is(err, message.ErrInvalidInput) ||
-		errors.Is(err, message.ErrNotFound)
+		errors.Is(err, message.ErrNotFound) ||
+		errors.Is(err, authorization.ErrForbidden)
 }

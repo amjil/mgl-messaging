@@ -124,6 +124,18 @@ export interface WSFrame<T = unknown> {
   data: T;
 }
 
+export type AuthzAction =
+  | 'direct.create'
+  | 'channel.create'
+  | 'message.read'
+  | 'message.send';
+
+export interface AuthzTokenRequest {
+  action: AuthzAction;
+  conversationId?: string;
+  targetUserId?: string;
+}
+
 export interface MessagingClientOptions {
   /** Base HTTP URL, e.g. "https://messaging.amjil.net" */
   baseUrl: string;
@@ -141,4 +153,6 @@ export interface MessagingClientOptions {
   heartbeatTimeoutMs?: number;
   /** Max reconnect backoff delay in ms (default: 30000) */
   maxReconnectDelayMs?: number;
+  /** Optional provider for short-lived business-app authz tokens (Xamt / Zangila) */
+  getAuthzToken?: (req: AuthzTokenRequest) => string | undefined | Promise<string | undefined>;
 }

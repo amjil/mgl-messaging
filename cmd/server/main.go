@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"mgl-messaging/internal/auth"
+	"mgl-messaging/internal/authorization"
 	"mgl-messaging/internal/config"
 	"mgl-messaging/internal/conversation"
 	"mgl-messaging/internal/database"
@@ -53,8 +54,9 @@ func main() {
 		cfg.MaxSendQueue,
 		cfg.MaxConnsPerUser,
 	)
-	convSvc := conversation.NewService(pool, hub, cfg.MaxGroupMembers)
-	msgSvc := message.NewService(pool, hub, cfg.RecallWindow)
+	authzVerifier := authorization.NewVerifier(cfg.AuthzSecrets, cfg.AuthzRequired, cfg.AuthzMaxTTL)
+	convSvc := conversation.NewService(pool, hub, authzVerifier, cfg.MaxGroupMembers)
+	msgSvc := message.NewService(pool, hub, authzVerifier, cfg.RecallWindow)
 	hub.BindMessageService(msgSvc)
 
 	// Start background Outbox publisher.

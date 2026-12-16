@@ -24,6 +24,9 @@ type Config struct {
 	HTTPMaxBodyBytes int64
 	MaxGroupMembers  int
 	RecallWindow     time.Duration
+	AuthzSecrets     map[string]string
+	AuthzRequired    bool
+	AuthzMaxTTL      time.Duration
 }
 
 func Load() Config {
@@ -44,6 +47,9 @@ func Load() Config {
 		HTTPMaxBodyBytes: getEnvInt64("HTTP_MAX_BODY_BYTES", 1<<20), // 1 MiB
 		MaxGroupMembers:  getEnvInt("MAX_GROUP_MEMBERS", 500),
 		RecallWindow:     getEnvDuration("MESSAGE_RECALL_WINDOW", 2*time.Minute), // 0 disables time limit
+		AuthzSecrets:     getEnvMap("APP_AUTHZ_SECRETS"),
+		AuthzRequired:    getEnvBool("AUTHZ_REQUIRED", false),
+		AuthzMaxTTL:      getEnvDuration("AUTHZ_MAX_TTL", 15*time.Minute),
 	}
 }
 
@@ -104,6 +110,26 @@ func getEnvList(key string, fallback []string) []string {
 	}
 	if len(out) == 0 {
 		return fallback
+	}
+	return out
+}
+
+func getEnvMap(key string) map[string]string {
+	out := make(map[string]string)
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return out
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k != "" && v != "" {
+			out[k] = v
+		}
 	}
 	return out
 }

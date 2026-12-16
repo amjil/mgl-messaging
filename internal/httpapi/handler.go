@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mgl-messaging/internal/auth"
+	"mgl-messaging/internal/authorization"
 	"mgl-messaging/internal/conversation"
 	"mgl-messaging/internal/message"
 	"mgl-messaging/internal/realtime"
@@ -80,6 +81,7 @@ func NewRouter(
 		r.Use(middleware.Timeout(15 * time.Second))
 		r.Use(maxBodyMiddleware(maxBodyBytes))
 		r.Use(s.auth.Middleware)
+		r.Use(authorization.ExtractTokenMiddleware)
 
 		r.Post("/ws/ticket", s.handleIssueWSTicket)
 
@@ -132,7 +134,7 @@ func corsMiddleware(allowedOrigins []string) func(http.Handler) http.Handler {
 					w.Header().Set("Access-Control-Allow-Credentials", "true")
 				}
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-App-Key")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-App-Key, X-App-Authz")
 				w.Header().Set("Access-Control-Max-Age", "600")
 			}
 
@@ -525,7 +527,8 @@ func handleServiceErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, conversation.ErrForbidden),
 		errors.Is(err, message.ErrForbidden),
-		errors.Is(err, message.ErrRecallWindowExpired):
+		errors.Is(err, message.ErrRecallWindowExpired),
+		errors.Is(err, authorization.ErrForbidden):
 		writeErr(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, conversation.ErrNotFound), errors.Is(err, message.ErrNotFound):
 		writeErr(w, http.StatusNotFound, err.Error())

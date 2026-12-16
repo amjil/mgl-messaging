@@ -1,4 +1,5 @@
 import type {
+  AuthzTokenRequest,
   Conversation,
   ConversationMember,
   ConnectionState,
@@ -50,6 +51,7 @@ export class MessagingClient {
   private readonly wsUrl: string;
   private readonly appKey: string;
   private readonly getToken: () => string | Promise<string>;
+  private readonly getAuthzToken?: MessagingClientOptions['getAuthzToken'];
   private readonly deviceId: string;
   private readonly heartbeatIntervalMs: number;
   private readonly heartbeatTimeoutMs: number;
@@ -75,6 +77,7 @@ export class MessagingClient {
     this.wsUrl = this.baseUrl.replace(/^http/, 'ws') + '/ws';
     this.appKey = options.appKey;
     this.getToken = options.getToken;
+    this.getAuthzToken = options.getAuthzToken;
     this.deviceId = options.deviceId || this.loadOrCreateDeviceId();
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 25_000;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 10_000;
@@ -384,10 +387,12 @@ export class MessagingClient {
   // ---------- REST + Messaging Operations ----------
 
   async createDirect(targetUserId: string, sharingPolicy: SharingPolicy = 'shared') {
+    const authz = await this.resolveAuthz({ action: 'direct.create', targetUserId });
     return this.request<{ conversation_id: string; conversation_type: 'direct'; created: boolean }>(
       'POST',
       '/api/v1/conversations/direct',
       { target_user_id: targetUserId, sharing_policy: sharingPolicy },
+      authz,
     );
   }
 
@@ -396,6 +401,16 @@ export class MessagingClient {
       'POST',
       '/api/v1/conversations/groups',
       { title, member_ids: memberIds },
+    );
+  }
+
+  async createChannel(title: string, memberIds: string[]) {
+    const authz = await this.resolveAuthz({ action: 'channel.create' });
+    return this.request<{ conversation_id: string; conversation_type: 'channel' }>(
+      'POST',
+      '/api/v1/conversations/channels',
+      { title, member_ids: memberIds },
+      authz,
     );
   }
 
@@ -442,6 +457,7 @@ export class MessagingClient {
     conversationId: string,
     params?: { before_sequence?: number; after_sequence?: number; limit?: number },
   ): Promise<Message[]> {
+    const authz = await this.resolveAuthz({ action: 'message.read', conversationId });
     const qs = new URLSearchParams();
     if (params?.before_sequence) qs.set('before_sequence', String(params.before_sequence));
     if (params?.after_sequence) qs.set('after_sequence', String(params.after_sequence));
@@ -450,6 +466,8 @@ export class MessagingClient {
     const res = await this.request<{ items: Message[] }>(
       'GET',
       `/api/v1/conversations/${conversationId}/messages${suffix}`,
+      undefined,
+      authz,
     );
     return res.items ?? [];
   }
@@ -479,6 +497,10 @@ export class MessagingClient {
    * Sends via WebSocket when connected; falls back to REST with the same client_message_id for idempotency.
    */
   async sendMessage(payload: SendMessagePayload): Promise<{ message_id: string; conversation_id: string; sequence: number }> {
+    const authz = await this.resolveAuthz({
+      action: 'message.send',
+      conversationId: payload.conversation_id,
+    });
     const clientMsgId = payload.client_message_id || this.generateUUID();
     const body = {
       client_message_id: clientMsgId,
@@ -490,7 +512,7 @@ export class MessagingClient {
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
-        return await this.sendViaWS(payload.conversation_id, body);
+        return await this.sendViaWS(payload.conversation_id, body, authz);
       } catch (err) {
         // Do not retry via REST if server explicitly rejected the message permanently.
         if (err instanceof MessagingError && err.permanent) {
@@ -504,6 +526,7 @@ export class MessagingClient {
       'POST',
       `/api/v1/conversations/${payload.conversation_id}/messages`,
       body,
+      authz,
     );
     return {
       message_id: msg.message_id,
@@ -521,6 +544,7 @@ export class MessagingClient {
       reply_to: string | null;
       attachments: SendMessagePayload['attachments'];
     },
+    authzToken?: string,
   ): Promise<{ message_id: string; conversation_id: string; sequence: number }> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -531,7 +555,11 @@ export class MessagingClient {
       this.pendingAcks.set(body.client_message_id, { resolve, reject, timer });
       const sent = this.sendRawFrame({
         type: 'message.send',
-        data: { conversation_id: conversationId, ...body },
+        data: {
+          conversation_id: conversationId,
+          ...body,
+          ...(authzToken ? { authz_token: authzToken } : {}),
+        },
       });
       if (!sent) {
         clearTimeout(timer);
@@ -569,15 +597,20 @@ export class MessagingClient {
 
   // ---------- Internal Helpers ----------
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: string, path: string, body?: unknown, authzToken?: string): Promise<T> {
     const token = await this.getToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-App-Key': this.appKey,
+      Authorization: `Bearer ${token}`,
+    };
+    if (authzToken) {
+      headers['X-App-Authz'] = authzToken;
+    }
+
     const res = await fetch(`${this.baseUrl}${path}`, {
       method,
-      headers: {
-        'Content-Type': 'application/json',
-        'X-App-Key': this.appKey,
-        Authorization: `Bearer ${token}`,
-      },
+      headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
 
@@ -589,6 +622,11 @@ export class MessagingClient {
       return undefined as T;
     }
     return (await res.json()) as T;
+  }
+
+  private async resolveAuthz(req: AuthzTokenRequest): Promise<string | undefined> {
+    if (!this.getAuthzToken) return undefined;
+    return await this.getAuthzToken(req);
   }
 
   private rejectAllPendingAcks(err: Error): void {

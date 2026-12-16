@@ -1,5 +1,7 @@
 export type {
   Attachment,
+  AuthzAction,
+  AuthzTokenRequest,
   ConnectionState,
   Conversation,
   ConversationMember,
