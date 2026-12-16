@@ -1,6 +1,11 @@
 import type {
   Conversation,
   ConnectionState,
+  ConversationMember,
+  MemberAddedEvent,
+  MemberRemovedEvent,
+  MemberRole,
+  MemberRoleUpdatedEvent,
   Message,
   MessagingClientOptions,
   Presence,
@@ -18,6 +23,9 @@ export interface MessagingEventMap {
   messageNew: Message;
   messageUpdated: Message;
   messageDeleted: { message_id: string; conversation_id: string; deleted_at: string };
+  memberAdded: MemberAddedEvent;
+  memberRemoved: MemberRemovedEvent;
+  memberRoleUpdated: MemberRoleUpdatedEvent;
   error: { message: string };
 }
 
@@ -215,6 +223,22 @@ export class MessagingClient {
 
       case 'message.deleted':
         this.emit('messageDeleted', frame.data as { message_id: string; conversation_id: string; deleted_at: string });
+        break;
+
+      case 'conversation.member_added':
+        this.emit('memberAdded', frame.data as MemberAddedEvent);
+        break;
+
+      case 'conversation.member_removed':
+        this.emit('memberRemoved', frame.data as MemberRemovedEvent);
+        break;
+
+      case 'conversation.member_role_updated':
+        this.emit('memberRoleUpdated', frame.data as MemberRoleUpdatedEvent);
+        break;
+
+      case 'pong':
+        // Server keepalive reply; no-op unless RTT metrics are needed.
         break;
 
       case 'error':
@@ -433,6 +457,36 @@ export class MessagingClient {
 
   async getPresence(userId: string): Promise<Presence> {
     return this.request<Presence>('GET', `/api/v1/users/${userId}/presence`);
+  }
+
+  async listMembers(conversationId: string): Promise<ConversationMember[]> {
+    const res = await this.request<{ items: ConversationMember[] }>(
+      'GET',
+      `/api/v1/conversations/${conversationId}/members`,
+    );
+    return res.items ?? [];
+  }
+
+  async addMembers(conversationId: string, userIds: string[]): Promise<void> {
+    await this.request<void>('POST', `/api/v1/conversations/${conversationId}/members`, {
+      user_ids: userIds,
+    });
+  }
+
+  async removeMember(conversationId: string, userId: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/v1/conversations/${conversationId}/members/${userId}`);
+  }
+
+  async updateMemberRole(
+    conversationId: string,
+    userId: string,
+    role: MemberRole,
+  ): Promise<{ conversation_id: string; user_id: string; role: MemberRole }> {
+    return this.request<{ conversation_id: string; user_id: string; role: MemberRole }>(
+      'PATCH',
+      `/api/v1/conversations/${conversationId}/members/${userId}/role`,
+      { role },
+    );
   }
 
   // ---------- Internal Helpers ----------

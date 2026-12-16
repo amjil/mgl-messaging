@@ -61,6 +61,44 @@ export interface UIMessage extends Message {
   error?: string;
 }
 
+export type MemberRole = 'owner' | 'admin' | 'member';
+
+export interface ConversationMember {
+  conversation_id: string;
+  user_id: string;
+  member_role: MemberRole;
+  joined_at: string;
+  last_read_sequence: number;
+  last_delivered_sequence: number;
+  muted_until?: string | null;
+}
+
+export interface MemberAddedEvent {
+  conversation_id: string;
+  user_ids: string[];
+  added_by: string;
+  occurred_at: string;
+}
+
+export interface MemberRemovedEvent {
+  conversation_id: string;
+  user_id: string;
+  removed_by: string;
+  reason: 'left' | 'removed';
+  occurred_at: string;
+}
+
+export interface MemberRoleUpdatedEvent {
+  conversation_id: string;
+  user_id: string;
+  old_role: MemberRole;
+  new_role: MemberRole;
+  updated_by: string;
+  occurred_at: string;
+  previous_owner_id?: string;
+  previous_owner_role?: MemberRole;
+}
+
 export interface Presence {
   user_id: string;
   status: 'online' | 'offline' | 'away';

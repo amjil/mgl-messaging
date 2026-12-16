@@ -5,6 +5,11 @@ import type {
   Attachment,
   ConnectionState,
   Conversation,
+  ConversationMember,
+  MemberAddedEvent,
+  MemberRemovedEvent,
+  MemberRole,
+  MemberRoleUpdatedEvent,
   Message,
   MessagingClientOptions,
   PendingMessage,
@@ -12,6 +17,20 @@ import type {
 } from './types';
 
 const MAX_AUTO_RETRIES = 5;
+
+const ROLE_WEIGHT: Record<MemberRole, number> = {
+  owner: 0,
+  admin: 1,
+  member: 2,
+};
+
+function sortMembers(list: ConversationMember[]): ConversationMember[] {
+  return [...list].sort((a, b) => {
+    const diff = (ROLE_WEIGHT[a.member_role] ?? 2) - (ROLE_WEIGHT[b.member_role] ?? 2);
+    if (diff !== 0) return diff;
+    return a.joined_at.localeCompare(b.joined_at);
+  });
+}
 
 export function useMessaging(options: MessagingClientOptions) {
   const client = new MessagingClient(options);
@@ -21,6 +40,7 @@ export function useMessaging(options: MessagingClientOptions) {
   const currentUserId = ref<string>(options.currentUserId ?? '');
   const conversations = ref<Conversation[]>([]);
   const messagesByConv = reactive<Record<string, UIMessage[]>>({});
+  const membersByConv = reactive<Record<string, ConversationMember[]>>({});
 
   // Confirmed server messages: convId -> Map<message_id, Message>
   const confirmedIndex = new Map<string, Map<string, Message>>();
@@ -30,6 +50,87 @@ export function useMessaging(options: MessagingClientOptions) {
   const maxSeqByConv = new Map<string, number>();
 
   let isFlushing = false;
+
+  // ---------- Member State Helpers (Idempotent) ----------
+
+  function applyMemberAdded(evt: MemberAddedEvent): void {
+    const convId = evt.conversation_id;
+
+    // If current user was added to a conversation not in the local list, refresh conversations.
+    if (
+      currentUserId.value &&
+      evt.user_ids.includes(currentUserId.value) &&
+      !conversations.value.some((c) => c.conversation_id === convId)
+    ) {
+      void refreshConversations();
+    }
+
+    // Only patch member list in memory if this conversation's members were already loaded.
+    const existing = membersByConv[convId];
+    if (!existing) return;
+
+    const byUser = new Map(existing.map((m) => [m.user_id, m]));
+    let changed = false;
+    for (const uid of evt.user_ids) {
+      if (!byUser.has(uid)) {
+        byUser.set(uid, {
+          conversation_id: convId,
+          user_id: uid,
+          member_role: 'member',
+          joined_at: evt.occurred_at,
+          last_read_sequence: 0,
+          last_delivered_sequence: 0,
+        });
+        changed = true;
+      }
+    }
+    if (changed) {
+      membersByConv[convId] = sortMembers(Array.from(byUser.values()));
+    }
+  }
+
+  function applyMemberRemoved(evt: MemberRemovedEvent): void {
+    const convId = evt.conversation_id;
+
+    // Remove conversation locally when current user leaves or is kicked.
+    if (currentUserId.value && evt.user_id === currentUserId.value) {
+      conversations.value = conversations.value.filter((c) => c.conversation_id !== convId);
+      delete membersByConv[convId];
+      maxSeqByConv.delete(convId);
+      return;
+    }
+
+    const existing = membersByConv[convId];
+    if (!existing) return;
+    membersByConv[convId] = existing.filter((m) => m.user_id !== evt.user_id);
+  }
+
+  function applyMemberRoleUpdated(evt: MemberRoleUpdatedEvent): void {
+    const existing = membersByConv[evt.conversation_id];
+    if (!existing) return;
+
+    let changed = false;
+    const updated = existing.map((m) => {
+      if (m.user_id === evt.user_id && m.member_role !== evt.new_role) {
+        changed = true;
+        return { ...m, member_role: evt.new_role };
+      }
+      if (
+        evt.previous_owner_id &&
+        evt.previous_owner_role &&
+        m.user_id === evt.previous_owner_id &&
+        m.member_role !== evt.previous_owner_role
+      ) {
+        changed = true;
+        return { ...m, member_role: evt.previous_owner_role };
+      }
+      return m;
+    });
+
+    if (changed) {
+      membersByConv[evt.conversation_id] = sortMembers(updated);
+    }
+  }
 
   // ---------- View Merging & Reconciliation ----------
 
@@ -45,7 +146,6 @@ export function useMessaging(options: MessagingClientOptions) {
     pendingIndex.forEach((p) => {
       if (p.conversation_id !== convId) return;
       pending.push({
-        // Temporary local key until server assigns message_id
         message_id: `local:${p.client_message_id}`,
         conversation_id: p.conversation_id,
         sequence: Number.MAX_SAFE_INTEGER,
@@ -82,7 +182,6 @@ export function useMessaging(options: MessagingClientOptions) {
       if (msg.sequence > maxSeq) {
         maxSeq = msg.sequence;
       }
-      // Reconcile optimistic message automatically via client_message_id.
       if (msg.client_message_id && pendingIndex.has(msg.client_message_id)) {
         pendingIndex.delete(msg.client_message_id);
         void outbox.remove(msg.client_message_id);
@@ -110,7 +209,6 @@ export function useMessaging(options: MessagingClientOptions) {
         .sort((a, b) => a.created_at.localeCompare(b.created_at));
 
       for (const item of queued) {
-        // Re-check in case message.new already reconciled it while flushing earlier items.
         if (!pendingIndex.has(item.client_message_id)) continue;
         await deliverPendingItem(item);
       }
@@ -135,7 +233,6 @@ export function useMessaging(options: MessagingClientOptions) {
         attachments: item.attachments,
       });
 
-      // Remove from local outbox and promote to confirmed if message.new has not arrived yet.
       pendingIndex.delete(item.client_message_id);
       await outbox.remove(item.client_message_id);
 
@@ -164,14 +261,14 @@ export function useMessaging(options: MessagingClientOptions) {
       const errMsg = err instanceof Error ? err.message : 'send failed';
       item.retry_count += 1;
 
-      const isPermanentClientErr = /^HTTP 4\d\d/.test(errMsg) && !errMsg.startsWith('HTTP 408') && !errMsg.startsWith('HTTP 429');
+      const isPermanentClientErr =
+        /^HTTP 4\d\d/.test(errMsg) && !errMsg.startsWith('HTTP 408') && !errMsg.startsWith('HTTP 429');
       const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
 
       if (isPermanentClientErr || (!isOffline && item.retry_count >= MAX_AUTO_RETRIES)) {
         item.status = 'failed';
         item.error = errMsg;
       } else {
-        // Keep queued for automatic retry once connectivity or WS recovers.
         item.status = 'queued';
         item.error = errMsg;
       }
@@ -183,14 +280,20 @@ export function useMessaging(options: MessagingClientOptions) {
   // ---------- Client & Network Event Bindings ----------
 
   async function syncAllLoadedConversations(): Promise<void> {
-    const entries = Array.from(maxSeqByConv.entries());
-    await Promise.allSettled(
-      entries.map(async ([convId, lastSeq]) => {
+    const seqEntries = Array.from(maxSeqByConv.entries());
+    const loadedMemberConvIds = Object.keys(membersByConv);
+
+    await Promise.allSettled([
+      ...seqEntries.map(async ([convId, lastSeq]) => {
         if (lastSeq <= 0) return;
         const missed = await client.syncMissedMessages(convId, lastSeq);
         upsertConfirmedMessages(convId, missed);
       }),
-    );
+      // Refresh loaded member lists in case membership or roles changed while offline.
+      ...loadedMemberConvIds.map(async (convId) => {
+        await loadMembers(convId);
+      }),
+    ]);
   }
 
   const offState = client.on('stateChange', (s) => {
@@ -202,7 +305,6 @@ export function useMessaging(options: MessagingClientOptions) {
     if (isReconnect) {
       void syncAllLoadedConversations();
     }
-    // Flush queued offline messages as soon as the socket is ready.
     void flushOutbox();
   });
 
@@ -222,6 +324,10 @@ export function useMessaging(options: MessagingClientOptions) {
     ]);
   });
 
+  const offMemberAdded = client.on('memberAdded', applyMemberAdded);
+  const offMemberRemoved = client.on('memberRemoved', applyMemberRemoved);
+  const offMemberRoleUpdated = client.on('memberRoleUpdated', applyMemberRoleUpdated);
+
   const onBrowserOnline = () => {
     void flushOutbox();
   };
@@ -232,7 +338,6 @@ export function useMessaging(options: MessagingClientOptions) {
   // ---------- Public Actions ----------
 
   async function start(): Promise<void> {
-    // 1. Hydrate persisted offline queue first so pending bubbles render immediately.
     const persisted = await outbox.resetStaleSending();
     const touchedConvs = new Set<string>();
     for (const item of persisted) {
@@ -241,7 +346,6 @@ export function useMessaging(options: MessagingClientOptions) {
     }
     touchedConvs.forEach((cid) => rebuildConversationList(cid));
 
-    // 2. Connect WS and load conversations (gracefully tolerating offline start).
     await client.connect();
     try {
       await refreshConversations();
@@ -294,9 +398,69 @@ export function useMessaging(options: MessagingClientOptions) {
     return older.length >= limit;
   }
 
-  /**
-   * Optimistically enqueues a message into IndexedDB & UI, then attempts immediate delivery.
-   */
+  // ---------- Member Management Actions ----------
+
+  async function loadMembers(convId: string): Promise<ConversationMember[]> {
+    const items = await client.listMembers(convId);
+    const sorted = sortMembers(items);
+    membersByConv[convId] = sorted;
+    return sorted;
+  }
+
+  async function addMembers(convId: string, userIds: string[]): Promise<void> {
+    if (userIds.length === 0) return;
+    await client.addMembers(convId, userIds);
+    applyMemberAdded({
+      conversation_id: convId,
+      user_ids: userIds,
+      added_by: currentUserId.value,
+      occurred_at: new Date().toISOString(),
+    });
+  }
+
+  async function removeMember(convId: string, userId: string): Promise<void> {
+    await client.removeMember(convId, userId);
+    applyMemberRemoved({
+      conversation_id: convId,
+      user_id: userId,
+      removed_by: currentUserId.value,
+      reason: userId === currentUserId.value ? 'left' : 'removed',
+      occurred_at: new Date().toISOString(),
+    });
+  }
+
+  async function leaveConversation(convId: string): Promise<void> {
+    if (!currentUserId.value) {
+      throw new Error('currentUserId is not initialized yet');
+    }
+    await removeMember(convId, currentUserId.value);
+  }
+
+  async function updateMemberRole(convId: string, userId: string, role: MemberRole): Promise<void> {
+    const prevRole = membersByConv[convId]?.find((m) => m.user_id === userId)?.member_role ?? 'member';
+    await client.updateMemberRole(convId, userId, role);
+
+    applyMemberRoleUpdated({
+      conversation_id: convId,
+      user_id: userId,
+      old_role: prevRole,
+      new_role: role,
+      updated_by: currentUserId.value,
+      occurred_at: new Date().toISOString(),
+      ...(role === 'owner'
+        ? { previous_owner_id: currentUserId.value, previous_owner_role: 'admin' as MemberRole }
+        : {}),
+    });
+  }
+
+  /** Helper for rendering owner/admin UI controls in group and channel panels. */
+  function getMyRole(convId: string): MemberRole | null {
+    if (!currentUserId.value) return null;
+    return membersByConv[convId]?.find((m) => m.user_id === currentUserId.value)?.member_role ?? null;
+  }
+
+  // ---------- Message Sending Actions ----------
+
   async function sendOptimistic(
     convId: string,
     messageType: string,
@@ -321,7 +485,6 @@ export function useMessaging(options: MessagingClientOptions) {
     await outbox.put(pending);
     rebuildConversationList(convId);
 
-    // Fire-and-forget flush; UI reacts to status transitions automatically.
     void flushOutbox();
     return clientMsgId;
   }
@@ -330,7 +493,6 @@ export function useMessaging(options: MessagingClientOptions) {
     return sendOptimistic(convId, 'text', { text }, { replyTo });
   }
 
-  /** Manual retry for a failed message (reuses identical client_message_id for idempotency). */
   async function retryMessage(clientMessageId: string): Promise<void> {
     const item = pendingIndex.get(clientMessageId);
     if (!item) return;
@@ -342,7 +504,6 @@ export function useMessaging(options: MessagingClientOptions) {
     await flushOutbox();
   }
 
-  /** Discards a failed or queued local message before it reaches the server. */
   async function removePendingMessage(clientMessageId: string): Promise<void> {
     const item = pendingIndex.get(clientMessageId);
     if (!item) return;
@@ -357,6 +518,9 @@ export function useMessaging(options: MessagingClientOptions) {
     offNew();
     offUpdated();
     offDeleted();
+    offMemberAdded();
+    offMemberRemoved();
+    offMemberRoleUpdated();
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', onBrowserOnline);
     }
@@ -368,13 +532,21 @@ export function useMessaging(options: MessagingClientOptions) {
   return {
     client,
     connectionState,
+    currentUserId,
     conversations,
     messagesByConv,
+    membersByConv,
     start,
     destroy,
     refreshConversations,
     openConversation,
     loadOlderMessages,
+    loadMembers,
+    addMembers,
+    removeMember,
+    leaveConversation,
+    updateMemberRole,
+    getMyRole,
     sendOptimistic,
     sendText,
     retryMessage,
