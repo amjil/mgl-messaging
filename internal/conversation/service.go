@@ -2,7 +2,6 @@ package conversation
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"time"
 
@@ -11,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mgl-messaging/internal/authorization"
+	"mgl-messaging/internal/events"
 	"mgl-messaging/internal/model"
 )
 
@@ -36,14 +36,16 @@ type Service struct {
 	db              *pgxpool.Pool
 	dispatcher      Dispatcher
 	authz           Authorizer
+	events          *events.OutboxPublisher
 	maxGroupMembers int
 }
 
-func NewService(db *pgxpool.Pool, dispatcher Dispatcher, authz Authorizer, maxGroupMembers int) *Service {
+func NewService(db *pgxpool.Pool, dispatcher Dispatcher, authz Authorizer, eventPub *events.OutboxPublisher, maxGroupMembers int) *Service {
 	return &Service{
 		db:              db,
 		dispatcher:      dispatcher,
 		authz:           authz,
+		events:          eventPub,
 		maxGroupMembers: maxGroupMembers,
 	}
 }
@@ -137,7 +139,7 @@ func (s *Service) GetOrCreateDirect(ctx context.Context, p model.Principal, targ
 		}
 	}
 
-	if err := insertOutbox(ctx, tx, "conversation.created", "conversation", convID, map[string]any{
+	if err := s.events.Enqueue(ctx, tx, events.SubjectConversationCreated, map[string]any{
 		"conversation_id":   convID,
 		"conversation_type": "direct",
 		"app_scope":         p.AppKey,
@@ -150,6 +152,7 @@ func (s *Service) GetOrCreateDirect(ctx context.Context, p model.Principal, targ
 	if err := tx.Commit(ctx); err != nil {
 		return uuid.Nil, false, err
 	}
+	s.events.Notify()
 	return convID, true, nil
 }
 
@@ -219,7 +222,7 @@ func (s *Service) createMultiUserConversation(ctx context.Context, p model.Princ
 		}
 	}
 
-	if err := insertOutbox(ctx, tx, "conversation.created", "conversation", convID, map[string]any{
+	if err := s.events.Enqueue(ctx, tx, events.SubjectConversationCreated, map[string]any{
 		"conversation_id":   convID,
 		"conversation_type": convType,
 		"app_scope":         p.AppKey,
@@ -231,6 +234,7 @@ func (s *Service) createMultiUserConversation(ctx context.Context, p model.Princ
 	if err := tx.Commit(ctx); err != nil {
 		return uuid.Nil, err
 	}
+	s.events.Notify()
 	return convID, nil
 }
 
@@ -416,7 +420,7 @@ func (s *Service) AddMembers(ctx context.Context, p model.Principal, convID uuid
 		}
 		addedIDs = append(addedIDs, uid)
 
-		if err := insertOutbox(ctx, tx, "conversation.member_added", "conversation", convID, map[string]any{
+		if err := s.events.Enqueue(ctx, tx, events.SubjectMemberAdded, map[string]any{
 			"conversation_id": convID,
 			"user_id":         uid,
 			"added_by":        p.UserID,
@@ -427,6 +431,9 @@ func (s *Service) AddMembers(ctx context.Context, p model.Principal, convID uuid
 
 	if err := tx.Commit(ctx); err != nil {
 		return err
+	}
+	if len(addedIDs) > 0 {
+		s.events.Notify()
 	}
 
 	// Notify both existing and newly added active members after commit.
@@ -533,7 +540,7 @@ func (s *Service) RemoveMember(ctx context.Context, p model.Principal, convID, t
 	}
 	removed := tag.RowsAffected() > 0
 	if removed {
-		if err := insertOutbox(ctx, tx, "conversation.member_removed", "conversation", convID, map[string]any{
+		if err := s.events.Enqueue(ctx, tx, events.SubjectMemberRemoved, map[string]any{
 			"conversation_id": convID,
 			"user_id":         targetUserID,
 			"removed_by":      p.UserID,
@@ -545,6 +552,9 @@ func (s *Service) RemoveMember(ctx context.Context, p model.Principal, convID, t
 
 	if err := tx.Commit(ctx); err != nil {
 		return err
+	}
+	if removed {
+		s.events.Notify()
 	}
 
 	// Notify remaining active members plus the removed/departed user's devices.
@@ -660,13 +670,14 @@ func (s *Service) UpdateMemberRole(ctx context.Context, p model.Principal, convI
 		}
 	}
 
-	if err := insertOutbox(ctx, tx, "conversation.member_role_updated", "conversation", convID, eventPayload); err != nil {
+	if err := s.events.Enqueue(ctx, tx, events.SubjectMemberRoleUpdated, eventPayload); err != nil {
 		return err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
+	s.events.Notify()
 
 	if s.dispatcher != nil {
 		if recipients, err := s.activeMemberIDs(ctx, convID); err == nil {
@@ -705,16 +716,4 @@ func orderUUIDs(a, b uuid.UUID) (uuid.UUID, uuid.UUID) {
 		return a, b
 	}
 	return b, a
-}
-
-func insertOutbox(ctx context.Context, tx pgx.Tx, eventType, aggType string, aggID uuid.UUID, payload any) error {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(ctx, `
-		INSERT INTO outbox_events (event_id, event_type, aggregate_type, aggregate_id, payload)
-		VALUES ($1, $2, $3, $4, $5)
-	`, uuid.New(), eventType, aggType, aggID, raw)
-	return err
 }

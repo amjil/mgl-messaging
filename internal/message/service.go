@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mgl-messaging/internal/authorization"
+	"mgl-messaging/internal/events"
 	"mgl-messaging/internal/model"
 	"mgl-messaging/internal/storageclient"
 )
@@ -48,6 +49,7 @@ type Service struct {
 	db            *pgxpool.Pool
 	dispatcher    Dispatcher
 	authz         Authorizer
+	events        *events.OutboxPublisher
 	recallWindow  time.Duration
 	storageClient storageclient.Client
 	grantSigner   *storageclient.GrantSigner
@@ -57,6 +59,7 @@ func NewService(
 	db *pgxpool.Pool,
 	dispatcher Dispatcher,
 	authz Authorizer,
+	eventPub *events.OutboxPublisher,
 	recallWindow time.Duration,
 	storageClient storageclient.Client,
 	grantSigner *storageclient.GrantSigner,
@@ -65,6 +68,7 @@ func NewService(
 		db:            db,
 		dispatcher:    dispatcher,
 		authz:         authz,
+		events:        eventPub,
 		recallWindow:  recallWindow,
 		storageClient: storageClient,
 		grantSigner:   grantSigner,
@@ -303,26 +307,36 @@ func (s *Service) Send(ctx context.Context, p model.Principal, in SendInput) (*m
 		})
 	}
 
-	// Write message.created into Outbox within the same transaction.
-	eventPayload, _ := json.Marshal(map[string]any{
+	attRefs := make([]events.AttachmentRef, 0, len(msg.Attachments))
+	for _, a := range msg.Attachments {
+		resType, err := storageclient.MapAttachmentType(a.AttachmentType)
+		if err != nil {
+			continue
+		}
+		attRefs = append(attRefs, events.AttachmentRef{
+			AttachmentID: a.AttachmentID,
+			ResourceType: string(resType),
+			ObjectID:     a.StorageFileID,
+		})
+	}
+
+	if err := s.events.Enqueue(ctx, tx, events.SubjectMessageCreated, map[string]any{
 		"message_id":      msg.MessageID,
 		"conversation_id": msg.ConversationID,
 		"sequence":        msg.Sequence,
 		"sender_id":       msg.SenderID,
 		"app_scope":       appScope,
 		"message_type":    msg.MessageType,
+		"attachments":     attRefs,
 		"created_at":      msg.CreatedAt.UTC().Format(time.RFC3339),
-	})
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO outbox_events (event_id, event_type, aggregate_type, aggregate_id, payload)
-		VALUES ($1, 'message.created', 'message', $2, $3)
-	`, uuid.New(), msg.MessageID, eventPayload); err != nil {
+	}); err != nil {
 		return nil, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	s.events.Notify()
 
 	// Realtime push is best-effort and never blocks persistence.
 	if s.dispatcher != nil {
@@ -493,22 +507,19 @@ func (s *Service) Edit(ctx context.Context, p model.Principal, msgID uuid.UUID, 
 	m.EditedAt = &editedAt
 	m.Attachments = []model.Attachment{}
 
-	payload, _ := json.Marshal(map[string]any{
+	if err := s.events.Enqueue(ctx, tx, events.SubjectMessageUpdated, map[string]any{
 		"message_id":      m.MessageID,
 		"conversation_id": m.ConversationID,
 		"sender_id":       m.SenderID,
 		"edited_at":       editedAt.UTC().Format(time.RFC3339),
-	})
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO outbox_events (event_id, event_type, aggregate_type, aggregate_id, payload)
-		VALUES ($1, 'message.updated', 'message', $2, $3)
-	`, uuid.New(), m.MessageID, payload); err != nil {
+	}); err != nil {
 		return nil, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	s.events.Notify()
 
 	if attMap, err := s.loadAttachments(ctx, []uuid.UUID{m.MessageID}); err == nil {
 		if atts, ok := attMap[m.MessageID]; ok {
@@ -580,22 +591,52 @@ func (s *Service) Recall(ctx context.Context, p model.Principal, msgID uuid.UUID
 		return err
 	}
 
-	payload, _ := json.Marshal(map[string]any{
+	// Query attachments inside the recall transaction so mgl-storage can release exact refs.
+	attRows, err := tx.Query(ctx, `
+		SELECT attachment_id, storage_file_id, attachment_type
+		FROM message_attachments
+		WHERE message_id = $1
+	`, msgID)
+	if err != nil {
+		return err
+	}
+	var attRefs []events.AttachmentRef
+	for attRows.Next() {
+		var attID, objID uuid.UUID
+		var attType string
+		if err := attRows.Scan(&attID, &objID, &attType); err != nil {
+			attRows.Close()
+			return err
+		}
+		resType, mapErr := storageclient.MapAttachmentType(attType)
+		if mapErr != nil {
+			continue
+		}
+		attRefs = append(attRefs, events.AttachmentRef{
+			AttachmentID: attID,
+			ResourceType: string(resType),
+			ObjectID:     objID,
+		})
+	}
+	attRows.Close()
+	if err := attRows.Err(); err != nil {
+		return err
+	}
+
+	if err := s.events.Enqueue(ctx, tx, events.SubjectMessageDeleted, map[string]any{
 		"message_id":      msgID,
 		"conversation_id": convID,
 		"sender_id":       senderID,
+		"attachments":     attRefs,
 		"deleted_at":      deletedAt.UTC().Format(time.RFC3339),
-	})
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO outbox_events (event_id, event_type, aggregate_type, aggregate_id, payload)
-		VALUES ($1, 'message.deleted', 'message', $2, $3)
-	`, uuid.New(), msgID, payload); err != nil {
+	}); err != nil {
 		return err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
+	s.events.Notify()
 
 	if s.dispatcher != nil {
 		if members, err := s.activeMemberIDs(ctx, convID); err == nil {
@@ -663,15 +704,11 @@ func (s *Service) updateCursor(ctx context.Context, p model.Principal, convID uu
 			return err
 		}
 		if tag.RowsAffected() > 0 {
-			payload, _ := json.Marshal(map[string]any{
+			if err := s.events.Enqueue(ctx, tx, events.SubjectMessageRead, map[string]any{
 				"conversation_id":    convID,
 				"user_id":            p.UserID,
 				"last_read_sequence": seq,
-			})
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO outbox_events (event_id, event_type, aggregate_type, aggregate_id, payload)
-				VALUES ($1, 'message.read', 'conversation', $2, $3)
-			`, uuid.New(), convID, payload); err != nil {
+			}); err != nil {
 				return err
 			}
 		}
@@ -685,7 +722,13 @@ func (s *Service) updateCursor(ctx context.Context, p model.Principal, convID uu
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if isRead {
+		s.events.Notify()
+	}
+	return nil
 }
 
 func (s *Service) IssueAttachmentGrant(

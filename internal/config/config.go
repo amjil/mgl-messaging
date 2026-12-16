@@ -20,7 +20,10 @@ type Config struct {
 	AllowedOrigins      []string
 	EventBusEnabled     bool
 	EventBusEndpoint    string
-	EventBusSubject     string
+	EventBusUser        string
+	EventBusPassword    string
+	EventBusToken       string
+	EventBusTLSCA       string
 	WSHeartbeat         time.Duration
 	WSTimeout           time.Duration
 	WSMaxMsgSize        int64
@@ -54,7 +57,10 @@ func Load() Config {
 		AllowedOrigins:      getEnvList("CORS_ALLOWED_ORIGINS", []string{"*"}),
 		EventBusEnabled:     getEnvBool("EVENT_BUS_ENABLED", false),
 		EventBusEndpoint:    getEnv("MGL_EVENT_BUS_ENDPOINT", "nats://127.0.0.1:4222"),
-		EventBusSubject:     getEnv("MGL_EVENT_BUS_PREFIX", "mgl.messaging"),
+		EventBusUser:        getEnv("MGL_EVENT_BUS_USER", "mgl-messaging"),
+		EventBusPassword:    strings.TrimSpace(os.Getenv("MGL_EVENT_BUS_PASSWORD")),
+		EventBusToken:       strings.TrimSpace(os.Getenv("MGL_EVENT_BUS_TOKEN")),
+		EventBusTLSCA:       strings.TrimSpace(os.Getenv("MGL_EVENT_BUS_TLS_CA")),
 		WSHeartbeat:         30 * time.Second,
 		WSTimeout:           60 * time.Second,
 		WSMaxMsgSize:        getEnvInt64("WS_MAX_MESSAGE_SIZE", 65536),

@@ -9,42 +9,82 @@ import (
 	"syscall"
 	"time"
 
+	busclient "github.com/amjil/mgl-event-bus/pkg/client"
+	busconfig "github.com/amjil/mgl-event-bus/pkg/config"
+	busoutbox "github.com/amjil/mgl-event-bus/pkg/outbox"
+
 	"mgl-messaging/internal/auth"
 	"mgl-messaging/internal/authorization"
 	"mgl-messaging/internal/config"
 	"mgl-messaging/internal/conversation"
 	"mgl-messaging/internal/database"
-	"mgl-messaging/internal/eventbus"
+	"mgl-messaging/internal/events"
 	"mgl-messaging/internal/httpapi"
 	"mgl-messaging/internal/message"
-	"mgl-messaging/internal/outbox"
 	"mgl-messaging/internal/realtime"
 	"mgl-messaging/internal/storageclient"
 )
 
 func main() {
 	cfg := config.Load()
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	pool, err := database.NewPool(ctx, cfg.DatabaseURL)
 	if err != nil {
-		slog.Error("failed to connect postgresql", "err", err)
+		logger.Error("failed to connect postgresql", "err", err)
 		os.Exit(1)
 	}
 	defer pool.Close()
 
-	var pub eventbus.Publisher = eventbus.NoopPublisher{}
+	var (
+		bus          *busclient.Client
+		outboxWorker *busoutbox.Worker
+	)
+	outboxStore := busoutbox.NewStore(pool)
+
 	if cfg.EventBusEnabled {
-		natsPub, err := eventbus.NewNATSPublisher(cfg.EventBusEndpoint, cfg.EventBusSubject)
+		var err error
+		bus, err = busclient.Connect(busconfig.Config{
+			ServiceName: events.ServiceName,
+			URL:         cfg.EventBusEndpoint,
+			Username:    cfg.EventBusUser,
+			Password:    cfg.EventBusPassword,
+			Token:       cfg.EventBusToken,
+			TLSCAFile:   cfg.EventBusTLSCA,
+			Logger:      logger,
+		})
 		if err != nil {
-			slog.Error("failed to connect mgl-event-bus", "err", err)
+			logger.Error("failed to connect mgl-event-bus", "err", err)
 			os.Exit(1)
 		}
-		pub = natsPub
+
+		outboxWorker, err = busoutbox.NewWorker(pool, bus, busoutbox.WorkerConfig{
+			ServiceName: events.ServiceName,
+			Logger:      logger,
+		})
+		if err != nil {
+			logger.Error("failed to init outbox worker", "err", err)
+			os.Exit(1)
+		}
+		go func() {
+			_ = outboxWorker.Run(ctx)
+		}()
+
+		if err := events.RegisterConsumers(ctx, bus, pool, logger); err != nil {
+			logger.Error("failed to register event bus consumers", "err", err)
+			os.Exit(1)
+		}
 	}
-	defer pub.Close()
+
+	var notifier events.Notifier
+	if outboxWorker != nil {
+		notifier = outboxWorker
+	}
+	eventPub := events.NewOutboxPublisher(outboxStore, notifier)
 
 	authenticator := auth.NewAuthenticator(pool, auth.AuthenticatorConfig{
 		BaseURL:      cfg.AmjilIDBaseURL,
@@ -63,7 +103,7 @@ func main() {
 		cfg.MaxConnsPerUser,
 	)
 	authzVerifier := authorization.NewVerifier(cfg.AuthzSecrets, cfg.AuthzRequired, cfg.AuthzMaxTTL)
-	convSvc := conversation.NewService(pool, hub, authzVerifier, cfg.MaxGroupMembers)
+	convSvc := conversation.NewService(pool, hub, authzVerifier, eventPub, cfg.MaxGroupMembers)
 
 	var storageCli storageclient.Client
 	if cfg.StorageInternalURL != "" {
@@ -74,12 +114,8 @@ func main() {
 		})
 	}
 	grantSigner := storageclient.NewGrantSigner(cfg.StorageGrantSecret, cfg.StoragePublicURL, cfg.StorageGrantTTL)
-	msgSvc := message.NewService(pool, hub, authzVerifier, cfg.RecallWindow, storageCli, grantSigner)
+	msgSvc := message.NewService(pool, hub, authzVerifier, eventPub, cfg.RecallWindow, storageCli, grantSigner)
 	hub.BindMessageService(msgSvc)
-
-	// Start background Outbox publisher.
-	outboxWorker := outbox.NewWorker(pool, pub, 500*time.Millisecond)
-	go outboxWorker.Run(ctx)
 
 	router := httpapi.NewRouter(
 		pool,
@@ -97,16 +133,21 @@ func main() {
 	}
 
 	go func() {
-		slog.Info("mgl-messaging server started", "addr", cfg.Addr, "event_bus", cfg.EventBusEnabled)
+		logger.Info("mgl-messaging server started", "addr", cfg.Addr, "event_bus", cfg.EventBusEnabled)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error("http server error", "err", err)
+			logger.Error("http server error", "err", err)
 			os.Exit(1)
 		}
 	}()
 
 	<-ctx.Done()
-	slog.Info("shutting down mgl-messaging...")
+	logger.Info("shutting down mgl-messaging...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	if bus != nil {
+		if err := bus.Close(shutdownCtx); err != nil {
+			logger.Warn("event bus close warning", "err", err)
+		}
+	}
 }
