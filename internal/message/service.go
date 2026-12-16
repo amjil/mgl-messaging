@@ -14,9 +14,10 @@ import (
 )
 
 var (
-	ErrForbidden    = errors.New("forbidden")
-	ErrNotFound     = errors.New("not found")
-	ErrInvalidInput = errors.New("invalid input")
+	ErrForbidden           = errors.New("forbidden")
+	ErrNotFound            = errors.New("not found")
+	ErrInvalidInput        = errors.New("invalid input")
+	ErrRecallWindowExpired = errors.New("recall time window expired")
 )
 
 // Dispatcher decouples message persistence from WebSocket delivery.
@@ -25,12 +26,17 @@ type Dispatcher interface {
 }
 
 type Service struct {
-	db         *pgxpool.Pool
-	dispatcher Dispatcher
+	db           *pgxpool.Pool
+	dispatcher   Dispatcher
+	recallWindow time.Duration
 }
 
-func NewService(db *pgxpool.Pool, dispatcher Dispatcher) *Service {
-	return &Service{db: db, dispatcher: dispatcher}
+func NewService(db *pgxpool.Pool, dispatcher Dispatcher, recallWindow time.Duration) *Service {
+	return &Service{
+		db:           db,
+		dispatcher:   dispatcher,
+		recallWindow: recallWindow,
+	}
 }
 
 type SendInput struct {
@@ -318,15 +324,15 @@ func (s *Service) Edit(ctx context.Context, p model.Principal, msgID uuid.UUID, 
 	var m model.Message
 	var appScope, sharingPolicy string
 	err = tx.QueryRow(ctx, `
-		SELECT m.message_id, m.conversation_id, m.sequence, m.sender_id, m.message_type,
-		       m.reply_to, m.created_at, c.app_scope, c.sharing_policy
+		SELECT m.message_id, m.conversation_id, m.sequence, m.sender_id, m.client_message_id,
+		       m.message_type, m.reply_to, m.created_at, c.app_scope, c.sharing_policy
 		FROM messages m
 		JOIN conversations c ON c.conversation_id = m.conversation_id
-		WHERE m.message_id = $1 AND m.deleted_at IS NULL
+		WHERE m.message_id = $1 AND m.deleted_at IS NULL AND c.archived_at IS NULL
 		FOR UPDATE
 	`, msgID).Scan(
-		&m.MessageID, &m.ConversationID, &m.Sequence, &m.SenderID, &m.MessageType,
-		&m.ReplyTo, &m.CreatedAt, &appScope, &sharingPolicy,
+		&m.MessageID, &m.ConversationID, &m.Sequence, &m.SenderID, &m.ClientMessageID,
+		&m.MessageType, &m.ReplyTo, &m.CreatedAt, &appScope, &sharingPolicy,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -335,6 +341,20 @@ func (s *Service) Edit(ctx context.Context, p model.Principal, msgID uuid.UUID, 
 		return nil, err
 	}
 	if m.SenderID != p.UserID || (appScope != p.AppKey && sharingPolicy != "shared") {
+		return nil, ErrForbidden
+	}
+
+	// Ensure sender is still an active member of the conversation.
+	var activeMember bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM conversation_members
+			WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL
+		)
+	`, m.ConversationID, p.UserID).Scan(&activeMember); err != nil {
+		return nil, err
+	}
+	if !activeMember {
 		return nil, ErrForbidden
 	}
 
@@ -386,14 +406,15 @@ func (s *Service) Recall(ctx context.Context, p model.Principal, msgID uuid.UUID
 	defer tx.Rollback(ctx)
 
 	var convID, senderID uuid.UUID
+	var createdAt time.Time
 	var appScope, sharingPolicy string
 	err = tx.QueryRow(ctx, `
-		SELECT m.conversation_id, m.sender_id, c.app_scope, c.sharing_policy
+		SELECT m.conversation_id, m.sender_id, m.created_at, c.app_scope, c.sharing_policy
 		FROM messages m
 		JOIN conversations c ON c.conversation_id = m.conversation_id
-		WHERE m.message_id = $1 AND m.deleted_at IS NULL
+		WHERE m.message_id = $1 AND m.deleted_at IS NULL AND c.archived_at IS NULL
 		FOR UPDATE
-	`, msgID).Scan(&convID, &senderID, &appScope, &sharingPolicy)
+	`, msgID).Scan(&convID, &senderID, &createdAt, &appScope, &sharingPolicy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -402,6 +423,25 @@ func (s *Service) Recall(ctx context.Context, p model.Principal, msgID uuid.UUID
 	}
 	if senderID != p.UserID || (appScope != p.AppKey && sharingPolicy != "shared") {
 		return ErrForbidden
+	}
+
+	// Ensure sender is still an active member of the conversation.
+	var activeMember bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM conversation_members
+			WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL
+		)
+	`, convID, p.UserID).Scan(&activeMember); err != nil {
+		return err
+	}
+	if !activeMember {
+		return ErrForbidden
+	}
+
+	// Enforce configurable recall window (0 disables the time limit).
+	if s.recallWindow > 0 && time.Since(createdAt) > s.recallWindow {
+		return ErrRecallWindowExpired
 	}
 
 	var deletedAt time.Time

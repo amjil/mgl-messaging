@@ -45,16 +45,31 @@ func main() {
 	defer pub.Close()
 
 	authenticator := auth.NewAuthenticator(pool, cfg.JWTSecret, cfg.DevAuthEnabled)
-	convSvc := conversation.NewService(pool)
-	hub := realtime.NewHub(pool, cfg.WSHeartbeat, cfg.WSTimeout, cfg.WSMaxMsgSize, cfg.MaxSendQueue)
-	msgSvc := message.NewService(pool, hub)
+	hub := realtime.NewHub(
+		pool,
+		cfg.WSHeartbeat,
+		cfg.WSTimeout,
+		cfg.WSMaxMsgSize,
+		cfg.MaxSendQueue,
+		cfg.MaxConnsPerUser,
+	)
+	convSvc := conversation.NewService(pool, hub, cfg.MaxGroupMembers)
+	msgSvc := message.NewService(pool, hub, cfg.RecallWindow)
 	hub.BindMessageService(msgSvc)
 
 	// Start background Outbox publisher.
 	outboxWorker := outbox.NewWorker(pool, pub, 500*time.Millisecond)
 	go outboxWorker.Run(ctx)
 
-	router := httpapi.NewRouter(pool, authenticator, convSvc, msgSvc, hub, cfg.AllowedOrigins)
+	router := httpapi.NewRouter(
+		pool,
+		authenticator,
+		convSvc,
+		msgSvc,
+		hub,
+		cfg.AllowedOrigins,
+		cfg.HTTPMaxBodyBytes,
+	)
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           router,

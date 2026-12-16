@@ -35,6 +35,7 @@ func NewRouter(
 	msgSvc *message.Service,
 	hub *realtime.Hub,
 	allowedOrigins []string,
+	maxBodyBytes int64,
 ) http.Handler {
 	s := &Server{
 		db:      db,
@@ -47,7 +48,6 @@ func NewRouter(
 			WriteBufferSize: 4096,
 			CheckOrigin: func(r *http.Request) bool {
 				origin := r.Header.Get("Origin")
-				// Allow non-browser clients (e.g. mobile apps, CLI) that omit Origin.
 				if origin == "" {
 					return true
 				}
@@ -61,9 +61,7 @@ func NewRouter(
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 	r.Use(corsMiddleware(allowedOrigins))
-	r.Use(middleware.Timeout(15 * time.Second))
 
-	// Health checks
 	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -75,11 +73,12 @@ func NewRouter(
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
 
-	// WebSocket endpoint authenticated via short-lived ticket
+	// Keep WebSocket outside HTTP request timeout middleware.
 	r.Get("/ws", s.handleWebSocket)
 
-	// Authenticated REST API v1
 	r.Route("/api/v1", func(r chi.Router) {
+		r.Use(middleware.Timeout(15 * time.Second))
+		r.Use(maxBodyMiddleware(maxBodyBytes))
 		r.Use(s.auth.Middleware)
 
 		r.Post("/ws/ticket", s.handleIssueWSTicket)
@@ -89,8 +88,10 @@ func NewRouter(
 		r.Post("/conversations/channels", s.handleCreateChannel)
 		r.Get("/conversations", s.handleListConversations)
 		r.Get("/conversations/{conversation_id}", s.handleGetConversation)
+		r.Get("/conversations/{conversation_id}/members", s.handleListMembers)
 		r.Post("/conversations/{conversation_id}/members", s.handleAddMembers)
 		r.Delete("/conversations/{conversation_id}/members/{user_id}", s.handleRemoveMember)
+		r.Patch("/conversations/{conversation_id}/members/{user_id}/role", s.handleUpdateMemberRole)
 
 		r.Post("/conversations/{conversation_id}/messages", s.handleSendMessage)
 		r.Get("/conversations/{conversation_id}/messages", s.handleListMessages)
@@ -103,6 +104,17 @@ func NewRouter(
 	})
 
 	return r
+}
+
+func maxBodyMiddleware(limit int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if limit > 0 && r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 func corsMiddleware(allowedOrigins []string) func(http.Handler) http.Handler {
@@ -171,6 +183,11 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "invalid or expired ticket")
 		return
 	}
+	if !s.hub.CanAccept(p.UserID) {
+		writeErr(w, http.StatusTooManyRequests, realtime.ErrTooManyConnections.Error())
+		return
+	}
+
 	deviceID := r.URL.Query().Get("device_id")
 	if deviceID == "" {
 		deviceID = uuid.NewString()
@@ -183,14 +200,27 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	s.hub.ServeClient(ws, p, deviceID)
 }
 
+// decodeJSON maps MaxBytesError to 413 instead of a generic 400.
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleCreateDirect(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
 	var req struct {
 		TargetUserID  uuid.UUID `json:"target_user_id"`
 		SharingPolicy string    `json:"sharing_policy"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	convID, created, err := s.convSvc.GetOrCreateDirect(r.Context(), p, req.TargetUserID, req.SharingPolicy)
@@ -211,8 +241,7 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 		Title     string      `json:"title"`
 		MemberIDs []uuid.UUID `json:"member_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	convID, err := s.convSvc.CreateGroup(r.Context(), p, req.Title, req.MemberIDs)
@@ -232,8 +261,7 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		Title     string      `json:"title"`
 		MemberIDs []uuid.UUID `json:"member_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	convID, err := s.convSvc.CreateChannel(r.Context(), p, req.Title, req.MemberIDs)
@@ -288,6 +316,22 @@ func (s *Server) handleGetConversation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, conv)
 }
 
+func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	convID, err := uuid.Parse(chi.URLParam(r, "conversation_id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid conversation_id")
+		return
+	}
+
+	members, err := s.convSvc.ListMembers(r.Context(), p, convID)
+	if err != nil {
+		handleServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": members})
+}
+
 func (s *Server) handleAddMembers(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
 	convID, err := uuid.Parse(chi.URLParam(r, "conversation_id"))
@@ -298,8 +342,7 @@ func (s *Server) handleAddMembers(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		UserIDs []uuid.UUID `json:"user_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	if err := s.convSvc.AddMembers(r.Context(), p, convID, req.UserIDs); err != nil {
@@ -324,6 +367,34 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) handleUpdateMemberRole(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	convID, err := uuid.Parse(chi.URLParam(r, "conversation_id"))
+	targetID, err2 := uuid.Parse(chi.URLParam(r, "user_id"))
+	if err != nil || err2 != nil {
+		writeErr(w, http.StatusBadRequest, "invalid uuid")
+		return
+	}
+
+	var req struct {
+		Role string `json:"role"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+
+	if err := s.convSvc.UpdateMemberRole(r.Context(), p, convID, targetID, req.Role); err != nil {
+		handleServiceErr(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"conversation_id": convID,
+		"user_id":         targetID,
+		"role":            req.Role,
+	})
+}
+
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
 	convID, err := uuid.Parse(chi.URLParam(r, "conversation_id"))
@@ -338,8 +409,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		ReplyTo         *uuid.UUID                `json:"reply_to"`
 		Attachments     []message.AttachmentInput `json:"attachments"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	msg, err := s.msgSvc.Send(r.Context(), p, message.SendInput{
@@ -386,8 +456,7 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Content json.RawMessage `json:"content"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	msg, err := s.msgSvc.Edit(r.Context(), p, msgID, req.Content)
@@ -422,8 +491,7 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		LastReadSequence int64 `json:"last_read_sequence"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	if err := s.msgSvc.MarkRead(r.Context(), p, convID, req.LastReadSequence); err != nil {
@@ -451,7 +519,13 @@ func handleServiceErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, conversation.ErrInvalidInput), errors.Is(err, message.ErrInvalidInput):
 		writeErr(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, conversation.ErrForbidden), errors.Is(err, message.ErrForbidden):
+	case errors.Is(err, conversation.ErrLimitExceeded):
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, conversation.ErrOwnerMustTransfer):
+		writeErr(w, http.StatusConflict, err.Error())
+	case errors.Is(err, conversation.ErrForbidden),
+		errors.Is(err, message.ErrForbidden),
+		errors.Is(err, message.ErrRecallWindowExpired):
 		writeErr(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, conversation.ErrNotFound), errors.Is(err, message.ErrNotFound):
 		writeErr(w, http.StatusNotFound, err.Error())

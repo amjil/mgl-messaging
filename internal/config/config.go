@@ -20,6 +20,10 @@ type Config struct {
 	WSTimeout        time.Duration
 	WSMaxMsgSize     int64
 	MaxSendQueue     int
+	MaxConnsPerUser  int
+	HTTPMaxBodyBytes int64
+	MaxGroupMembers  int
+	RecallWindow     time.Duration
 }
 
 func Load() Config {
@@ -34,8 +38,12 @@ func Load() Config {
 		EventBusSubject:  getEnv("MGL_EVENT_BUS_PREFIX", "mgl.messaging"),
 		WSHeartbeat:      30 * time.Second,
 		WSTimeout:        60 * time.Second,
-		WSMaxMsgSize:     65536,
-		MaxSendQueue:     128,
+		WSMaxMsgSize:     getEnvInt64("WS_MAX_MESSAGE_SIZE", 65536),
+		MaxSendQueue:     getEnvInt("WS_MAX_SEND_QUEUE", 128),
+		MaxConnsPerUser:  getEnvInt("WS_MAX_CONNS_PER_USER", 10),
+		HTTPMaxBodyBytes: getEnvInt64("HTTP_MAX_BODY_BYTES", 1<<20), // 1 MiB
+		MaxGroupMembers:  getEnvInt("MAX_GROUP_MEMBERS", 500),
+		RecallWindow:     getEnvDuration("MESSAGE_RECALL_WINDOW", 2*time.Minute), // 0 disables time limit
 	}
 }
 
@@ -48,9 +56,35 @@ func getEnv(key, fallback string) string {
 
 func getEnvBool(key string, fallback bool) bool {
 	if v := os.Getenv(key); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err == nil {
+		if b, err := strconv.ParseBool(v); err == nil {
 			return b
+		}
+	}
+	return fallback
+}
+
+func getEnvInt(key string, fallback int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+func getEnvInt64(key string, fallback int64) int64 {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+func getEnvDuration(key string, fallback time.Duration) time.Duration {
+	if v := os.Getenv(key); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
 		}
 	}
 	return fallback

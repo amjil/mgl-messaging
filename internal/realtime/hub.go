@@ -3,6 +3,7 @@ package realtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -15,13 +16,16 @@ import (
 	"mgl-messaging/internal/model"
 )
 
+var ErrTooManyConnections = errors.New("too many active connections for user")
+
 type Hub struct {
-	db           *pgxpool.Pool
-	msgSvc       *message.Service
-	heartbeat    time.Duration
-	timeout      time.Duration
-	maxMsgSize   int64
-	maxSendQueue int
+	db              *pgxpool.Pool
+	msgSvc          *message.Service
+	heartbeat       time.Duration
+	timeout         time.Duration
+	maxMsgSize      int64
+	maxSendQueue    int
+	maxConnsPerUser int
 
 	mu    sync.RWMutex
 	conns map[uuid.UUID]map[uuid.UUID]*Client // user_id -> connection_id -> Client
@@ -35,20 +39,36 @@ type Client struct {
 	send      chan []byte
 }
 
-func NewHub(db *pgxpool.Pool, heartbeat, timeout time.Duration, maxMsgSize int64, maxSendQueue int) *Hub {
+func NewHub(
+	db *pgxpool.Pool,
+	heartbeat, timeout time.Duration,
+	maxMsgSize int64,
+	maxSendQueue, maxConnsPerUser int,
+) *Hub {
 	return &Hub{
-		db:           db,
-		heartbeat:    heartbeat,
-		timeout:      timeout,
-		maxMsgSize:   maxMsgSize,
-		maxSendQueue: maxSendQueue,
-		conns:        make(map[uuid.UUID]map[uuid.UUID]*Client),
+		db:              db,
+		heartbeat:       heartbeat,
+		timeout:         timeout,
+		maxMsgSize:      maxMsgSize,
+		maxSendQueue:    maxSendQueue,
+		maxConnsPerUser: maxConnsPerUser,
+		conns:           make(map[uuid.UUID]map[uuid.UUID]*Client),
 	}
 }
 
 // BindMessageService breaks the circular dependency between Hub and message.Service.
 func (h *Hub) BindMessageService(svc *message.Service) {
 	h.msgSvc = svc
+}
+
+// CanAccept performs a fast pre-upgrade check before consuming WS upgrade resources.
+func (h *Hub) CanAccept(userID uuid.UUID) bool {
+	if h.maxConnsPerUser <= 0 {
+		return true
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.conns[userID]) < h.maxConnsPerUser
 }
 
 func (h *Hub) ServeClient(ws *websocket.Conn, p model.Principal, deviceID string) {
@@ -60,10 +80,18 @@ func (h *Hub) ServeClient(ws *websocket.Conn, p model.Principal, deviceID string
 		send:      make(chan []byte, h.maxSendQueue),
 	}
 
-	h.register(c)
+	if err := h.register(c); err != nil {
+		// Reject cleanly with policy violation close frame if concurrent upgrades exceeded limit.
+		_ = ws.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, err.Error()),
+			time.Now().Add(2*time.Second),
+		)
+		_ = ws.Close()
+		return
+	}
 	defer h.unregister(c)
 
-	// Send connection.ready frame per spec 8.3.
 	h.enqueue(c, model.WSFrame{
 		Type: "connection.ready",
 		Data: map[string]any{
@@ -79,9 +107,13 @@ func (h *Hub) ServeClient(ws *websocket.Conn, p model.Principal, deviceID string
 	close(done)
 }
 
-func (h *Hub) register(c *Client) {
+func (h *Hub) register(c *Client) error {
 	h.mu.Lock()
 	userConns := h.conns[c.Principal.UserID]
+	if h.maxConnsPerUser > 0 && len(userConns) >= h.maxConnsPerUser {
+		h.mu.Unlock()
+		return ErrTooManyConnections
+	}
 	wasOffline := len(userConns) == 0
 	if userConns == nil {
 		userConns = make(map[uuid.UUID]*Client)
@@ -93,6 +125,7 @@ func (h *Hub) register(c *Client) {
 	if wasOffline {
 		h.updatePresence(c.Principal.UserID, "online")
 	}
+	return nil
 }
 
 func (h *Hub) unregister(c *Client) {

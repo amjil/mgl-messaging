@@ -14,17 +14,30 @@ import (
 )
 
 var (
-	ErrForbidden    = errors.New("forbidden")
-	ErrNotFound     = errors.New("conversation not found")
-	ErrInvalidInput = errors.New("invalid input")
+	ErrForbidden         = errors.New("forbidden")
+	ErrNotFound          = errors.New("conversation not found")
+	ErrInvalidInput      = errors.New("invalid input")
+	ErrLimitExceeded     = errors.New("member limit exceeded")
+	ErrOwnerMustTransfer = errors.New("owner must transfer ownership before leaving")
 )
 
-type Service struct {
-	db *pgxpool.Pool
+// Dispatcher decouples conversation mutations from WebSocket delivery.
+type Dispatcher interface {
+	DispatchToUsers(userIDs []uuid.UUID, appScope, sharingPolicy string, frame model.WSFrame)
 }
 
-func NewService(db *pgxpool.Pool) *Service {
-	return &Service{db: db}
+type Service struct {
+	db              *pgxpool.Pool
+	dispatcher      Dispatcher
+	maxGroupMembers int
+}
+
+func NewService(db *pgxpool.Pool, dispatcher Dispatcher, maxGroupMembers int) *Service {
+	return &Service{
+		db:              db,
+		dispatcher:      dispatcher,
+		maxGroupMembers: maxGroupMembers,
+	}
 }
 
 // GetOrCreateDirect guarantees a single direct conversation per (scope_key, user_low, user_high).
@@ -132,6 +145,20 @@ func (s *Service) CreateChannel(ctx context.Context, p model.Principal, title st
 }
 
 func (s *Service) createMultiUserConversation(ctx context.Context, p model.Principal, convType, title string, memberIDs []uuid.UUID) (uuid.UUID, error) {
+	// Deduplicate initial members and enforce configured group size limit.
+	uniqueMembers := make([]uuid.UUID, 0, len(memberIDs))
+	seen := map[uuid.UUID]bool{p.UserID: true}
+	for _, uid := range memberIDs {
+		if uid == uuid.Nil || seen[uid] {
+			continue
+		}
+		seen[uid] = true
+		uniqueMembers = append(uniqueMembers, uid)
+	}
+	if s.maxGroupMembers > 0 && len(uniqueMembers)+1 > s.maxGroupMembers {
+		return uuid.Nil, ErrLimitExceeded
+	}
+
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return uuid.Nil, err
@@ -148,7 +175,6 @@ func (s *Service) createMultiUserConversation(ctx context.Context, p model.Princ
 		return uuid.Nil, err
 	}
 
-	seen := map[uuid.UUID]bool{p.UserID: true}
 	_, err = tx.Exec(ctx,
 		`INSERT INTO conversation_members (conversation_id, user_id, member_role)
 		 VALUES ($1, $2, 'owner')`,
@@ -158,11 +184,7 @@ func (s *Service) createMultiUserConversation(ctx context.Context, p model.Princ
 		return uuid.Nil, err
 	}
 
-	for _, uid := range memberIDs {
-		if uid == uuid.Nil || seen[uid] {
-			continue
-		}
-		seen[uid] = true
+	for _, uid := range uniqueMembers {
 		_, err = tx.Exec(ctx,
 			`INSERT INTO conversation_members (conversation_id, user_id, member_role)
 			 VALUES ($1, $2, 'member')`,
@@ -256,13 +278,47 @@ func (s *Service) Get(ctx context.Context, p model.Principal, convID uuid.UUID) 
 	return &c, nil
 }
 
-func (s *Service) AddMembers(ctx context.Context, p model.Principal, convID uuid.UUID, userIDs []uuid.UUID) error {
-	conv, err := s.Get(ctx, p, convID)
-	if err != nil {
-		return err
+// ListMembers returns all active members of a conversation after verifying caller access.
+func (s *Service) ListMembers(ctx context.Context, p model.Principal, convID uuid.UUID) ([]model.ConversationMember, error) {
+	if _, err := s.Get(ctx, p, convID); err != nil {
+		return nil, err
 	}
-	if conv.ConversationType == "direct" {
-		return ErrForbidden
+
+	rows, err := s.db.Query(ctx, `
+		SELECT conversation_id, user_id, member_role, joined_at,
+		       last_read_sequence, last_delivered_sequence, muted_until
+		FROM conversation_members
+		WHERE conversation_id = $1 AND left_at IS NULL
+		ORDER BY
+			CASE member_role
+				WHEN 'owner' THEN 0
+				WHEN 'admin' THEN 1
+				ELSE 2
+			END,
+			joined_at ASC
+	`, convID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	members := make([]model.ConversationMember, 0)
+	for rows.Next() {
+		var m model.ConversationMember
+		if err := rows.Scan(
+			&m.ConversationID, &m.UserID, &m.MemberRole, &m.JoinedAt,
+			&m.LastReadSeq, &m.LastDeliveredSeq, &m.MutedUntil,
+		); err != nil {
+			return nil, err
+		}
+		members = append(members, m)
+	}
+	return members, rows.Err()
+}
+
+func (s *Service) AddMembers(ctx context.Context, p model.Principal, convID uuid.UUID, userIDs []uuid.UUID) error {
+	if len(userIDs) == 0 {
+		return ErrInvalidInput
 	}
 
 	tx, err := s.db.Begin(ctx)
@@ -271,20 +327,71 @@ func (s *Service) AddMembers(ctx context.Context, p model.Principal, convID uuid
 	}
 	defer tx.Rollback(ctx)
 
+	var convType, appScope, sharingPolicy string
+	err = tx.QueryRow(ctx, `
+		SELECT conversation_type, app_scope, sharing_policy
+		FROM conversations
+		WHERE conversation_id = $1 AND archived_at IS NULL
+		FOR UPDATE
+	`, convID).Scan(&convType, &appScope, &sharingPolicy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if convType == "direct" || (appScope != p.AppKey && sharingPolicy != "shared") {
+		return ErrForbidden
+	}
+
+	var actorRole string
+	err = tx.QueryRow(ctx, `
+		SELECT member_role FROM conversation_members
+		WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL
+	`, convID, p.UserID).Scan(&actorRole)
+	if errors.Is(err, pgx.ErrNoRows) || (actorRole != "owner" && actorRole != "admin") {
+		return ErrForbidden
+	}
+	if err != nil {
+		return err
+	}
+
+	var activeCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM conversation_members
+		WHERE conversation_id = $1 AND left_at IS NULL
+	`, convID).Scan(&activeCount); err != nil {
+		return err
+	}
+
+	seen := make(map[uuid.UUID]bool, len(userIDs))
+	addedIDs := make([]uuid.UUID, 0, len(userIDs))
 	for _, uid := range userIDs {
-		if uid == uuid.Nil {
+		if uid == uuid.Nil || seen[uid] {
 			continue
 		}
-		// Re-activate previously removed members cleanly without duplicate rows.
-		_, err = tx.Exec(ctx, `
+		seen[uid] = true
+
+		tag, err := tx.Exec(ctx, `
 			INSERT INTO conversation_members (conversation_id, user_id, member_role, joined_at, left_at)
 			VALUES ($1, $2, 'member', NOW(), NULL)
 			ON CONFLICT (conversation_id, user_id)
-			DO UPDATE SET left_at = NULL, joined_at = NOW()
+			DO UPDATE SET left_at = NULL, joined_at = NOW(), member_role = 'member'
+			WHERE conversation_members.left_at IS NOT NULL
 		`, convID, uid)
 		if err != nil {
 			return err
 		}
+		if tag.RowsAffected() == 0 {
+			continue
+		}
+
+		activeCount++
+		if s.maxGroupMembers > 0 && activeCount > s.maxGroupMembers {
+			return ErrLimitExceeded
+		}
+		addedIDs = append(addedIDs, uid)
+
 		if err := insertOutbox(ctx, tx, "conversation.member_added", "conversation", convID, map[string]any{
 			"conversation_id": convID,
 			"user_id":         uid,
@@ -293,23 +400,99 @@ func (s *Service) AddMembers(ctx context.Context, p model.Principal, convID uuid
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+
+	// Notify both existing and newly added active members after commit.
+	if s.dispatcher != nil && len(addedIDs) > 0 {
+		if recipients, err := s.activeMemberIDs(ctx, convID); err == nil {
+			s.dispatcher.DispatchToUsers(recipients, appScope, sharingPolicy, model.WSFrame{
+				Type: "conversation.member_added",
+				Data: map[string]any{
+					"conversation_id": convID,
+					"user_ids":        addedIDs,
+					"added_by":        p.UserID,
+					"occurred_at":     time.Now().UTC().Format(time.RFC3339),
+				},
+			})
+		}
+	}
+	return nil
 }
 
 func (s *Service) RemoveMember(ctx context.Context, p model.Principal, convID, targetUserID uuid.UUID) error {
-	conv, err := s.Get(ctx, p, convID)
-	if err != nil {
-		return err
-	}
-	if conv.ConversationType == "direct" {
-		return ErrForbidden
-	}
-
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+
+	var convType, appScope, sharingPolicy string
+	err = tx.QueryRow(ctx, `
+		SELECT conversation_type, app_scope, sharing_policy
+		FROM conversations
+		WHERE conversation_id = $1 AND archived_at IS NULL
+		FOR UPDATE
+	`, convID).Scan(&convType, &appScope, &sharingPolicy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if convType == "direct" || (appScope != p.AppKey && sharingPolicy != "shared") {
+		return ErrForbidden
+	}
+
+	var actorRole string
+	err = tx.QueryRow(ctx, `
+		SELECT member_role FROM conversation_members
+		WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL
+	`, convID, p.UserID).Scan(&actorRole)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrForbidden
+	}
+	if err != nil {
+		return err
+	}
+
+	isSelfLeave := targetUserID == p.UserID
+	if isSelfLeave && actorRole == "owner" {
+		var otherActiveCount int
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*) FROM conversation_members
+			WHERE conversation_id = $1 AND user_id <> $2 AND left_at IS NULL
+		`, convID, p.UserID).Scan(&otherActiveCount); err != nil {
+			return err
+		}
+		if otherActiveCount > 0 {
+			return ErrOwnerMustTransfer
+		}
+	}
+
+	if !isSelfLeave {
+		if actorRole != "owner" && actorRole != "admin" {
+			return ErrForbidden
+		}
+
+		var targetRole string
+		err = tx.QueryRow(ctx, `
+			SELECT member_role FROM conversation_members
+			WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL
+		`, convID, targetUserID).Scan(&targetRole)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		if targetRole == "owner" || (actorRole == "admin" && targetRole == "admin") {
+			return ErrForbidden
+		}
+	}
 
 	tag, err := tx.Exec(ctx, `
 		UPDATE conversation_members
@@ -319,16 +502,178 @@ func (s *Service) RemoveMember(ctx context.Context, p model.Principal, convID, t
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() > 0 {
+
+	reason := "removed"
+	if isSelfLeave {
+		reason = "left"
+	}
+	removed := tag.RowsAffected() > 0
+	if removed {
 		if err := insertOutbox(ctx, tx, "conversation.member_removed", "conversation", convID, map[string]any{
 			"conversation_id": convID,
 			"user_id":         targetUserID,
 			"removed_by":      p.UserID,
+			"reason":          reason,
 		}); err != nil {
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+
+	// Notify remaining active members plus the removed/departed user's devices.
+	if s.dispatcher != nil && removed {
+		if recipients, err := s.activeMemberIDs(ctx, convID); err == nil {
+			recipients = append(recipients, targetUserID)
+			s.dispatcher.DispatchToUsers(recipients, appScope, sharingPolicy, model.WSFrame{
+				Type: "conversation.member_removed",
+				Data: map[string]any{
+					"conversation_id": convID,
+					"user_id":         targetUserID,
+					"removed_by":      p.UserID,
+					"reason":          reason,
+					"occurred_at":     time.Now().UTC().Format(time.RFC3339),
+				},
+			})
+		}
+	}
+	return nil
+}
+
+func (s *Service) UpdateMemberRole(ctx context.Context, p model.Principal, convID, targetUserID uuid.UUID, newRole string) error {
+	if newRole != "owner" && newRole != "admin" && newRole != "member" {
+		return ErrInvalidInput
+	}
+	if targetUserID == uuid.Nil || targetUserID == p.UserID {
+		return ErrInvalidInput
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var convType, appScope, sharingPolicy string
+	err = tx.QueryRow(ctx, `
+		SELECT conversation_type, app_scope, sharing_policy
+		FROM conversations
+		WHERE conversation_id = $1 AND archived_at IS NULL
+		FOR UPDATE
+	`, convID).Scan(&convType, &appScope, &sharingPolicy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if convType == "direct" || (appScope != p.AppKey && sharingPolicy != "shared") {
+		return ErrForbidden
+	}
+
+	var actorRole string
+	err = tx.QueryRow(ctx, `
+		SELECT member_role FROM conversation_members
+		WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL
+	`, convID, p.UserID).Scan(&actorRole)
+	if errors.Is(err, pgx.ErrNoRows) || actorRole != "owner" {
+		return ErrForbidden
+	}
+	if err != nil {
+		return err
+	}
+
+	var targetRole string
+	err = tx.QueryRow(ctx, `
+		SELECT member_role FROM conversation_members
+		WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL
+	`, convID, targetUserID).Scan(&targetRole)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if targetRole == newRole {
+		return nil
+	}
+
+	eventPayload := map[string]any{
+		"conversation_id": convID,
+		"user_id":         targetUserID,
+		"old_role":        targetRole,
+		"new_role":        newRole,
+		"updated_by":      p.UserID,
+		"occurred_at":     time.Now().UTC().Format(time.RFC3339),
+	}
+
+	if newRole == "owner" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE conversation_members
+			SET member_role = 'admin'
+			WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL
+		`, convID, p.UserID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE conversation_members
+			SET member_role = 'owner'
+			WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL
+		`, convID, targetUserID); err != nil {
+			return err
+		}
+		eventPayload["previous_owner_id"] = p.UserID
+		eventPayload["previous_owner_role"] = "admin"
+	} else {
+		if _, err := tx.Exec(ctx, `
+			UPDATE conversation_members
+			SET member_role = $1
+			WHERE conversation_id = $2 AND user_id = $3 AND left_at IS NULL
+		`, newRole, convID, targetUserID); err != nil {
+			return err
+		}
+	}
+
+	if err := insertOutbox(ctx, tx, "conversation.member_role_updated", "conversation", convID, eventPayload); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+
+	if s.dispatcher != nil {
+		if recipients, err := s.activeMemberIDs(ctx, convID); err == nil {
+			s.dispatcher.DispatchToUsers(recipients, appScope, sharingPolicy, model.WSFrame{
+				Type: "conversation.member_role_updated",
+				Data: eventPayload,
+			})
+		}
+	}
+	return nil
+}
+
+func (s *Service) activeMemberIDs(ctx context.Context, convID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT user_id FROM conversation_members
+		WHERE conversation_id = $1 AND left_at IS NULL
+	`, convID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []uuid.UUID
+	for rows.Next() {
+		var uid uuid.UUID
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		ids = append(ids, uid)
+	}
+	return ids, rows.Err()
 }
 
 func orderUUIDs(a, b uuid.UUID) (uuid.UUID, uuid.UUID) {

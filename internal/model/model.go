@@ -28,6 +28,16 @@ type Conversation struct {
 	LastDeliveredSeq int64      `json:"last_delivered_sequence,omitempty"`
 }
 
+type ConversationMember struct {
+	ConversationID   uuid.UUID  `json:"conversation_id"`
+	UserID           uuid.UUID  `json:"user_id"`
+	MemberRole       string     `json:"member_role"`
+	JoinedAt         time.Time  `json:"joined_at"`
+	LastReadSeq      int64      `json:"last_read_sequence"`
+	LastDeliveredSeq int64      `json:"last_delivered_sequence"`
+	MutedUntil       *time.Time `json:"muted_until,omitempty"`
+}
+
 type Attachment struct {
 	AttachmentID   uuid.UUID       `json:"attachment_id"`
 	StorageFileID  uuid.UUID       `json:"storage_file_id"`

@@ -49,6 +49,11 @@ CREATE INDEX IF NOT EXISTS idx_conv_members_user_active
     ON conversation_members (user_id)
     WHERE left_at IS NULL;
 
+-- Guarantee at most one active owner per conversation at the DB layer.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_single_active_owner
+    ON conversation_members (conversation_id)
+    WHERE member_role = 'owner' AND left_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS direct_conversation_keys (
     scope_key       VARCHAR(128) NOT NULL,
     user_low        UUID NOT NULL,
