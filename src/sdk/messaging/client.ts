@@ -1,0 +1,508 @@
+import type {
+  Conversation,
+  ConnectionState,
+  Message,
+  MessagingClientOptions,
+  Presence,
+  SendMessagePayload,
+  SharingPolicy,
+  WSFrame,
+  WSTicketResponse,
+} from './types';
+
+type EventHandler<T = unknown> = (payload: T) => void;
+
+export interface MessagingEventMap {
+  stateChange: ConnectionState;
+  ready: { connection_id: string; user_id: string; server_time: string; isReconnect: boolean };
+  messageNew: Message;
+  messageUpdated: Message;
+  messageDeleted: { message_id: string; conversation_id: string; deleted_at: string };
+  error: { message: string };
+}
+
+interface PendingAck {
+  resolve: (ack: { message_id: string; conversation_id: string; sequence: number }) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export class MessagingClient {
+  private readonly baseUrl: string;
+  private readonly wsUrl: string;
+  private readonly appKey: string;
+  private readonly getToken: () => string | Promise<string>;
+  private readonly deviceId: string;
+  private readonly heartbeatIntervalMs: number;
+  private readonly maxReconnectDelayMs: number;
+
+  private ws: WebSocket | null = null;
+  private state: ConnectionState = 'disconnected';
+  private shouldReconnect = false;
+  private hasConnectedOnce = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private pendingAcks = new Map<string, PendingAck>();
+  private listeners = new Map<keyof MessagingEventMap, Set<EventHandler<never>>>();
+
+  private boundOnlineHandler: () => void;
+  private boundVisibilityHandler: () => void;
+
+  constructor(options: MessagingClientOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.wsUrl = this.baseUrl.replace(/^http/, 'ws') + '/ws';
+    this.appKey = options.appKey;
+    this.getToken = options.getToken;
+    this.deviceId = options.deviceId || this.loadOrCreateDeviceId();
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 25_000;
+    this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30_000;
+
+    this.boundOnlineHandler = () => {
+      if (this.shouldReconnect && this.state !== 'connected') {
+        this.reconnectNow();
+      }
+    };
+    this.boundVisibilityHandler = () => {
+      if (document.visibilityState === 'visible' && this.shouldReconnect && this.ws?.readyState !== WebSocket.OPEN) {
+        this.reconnectNow();
+      }
+    };
+  }
+
+  // ---------- Event Subscription ----------
+
+  on<K extends keyof MessagingEventMap>(event: K, handler: EventHandler<MessagingEventMap[K]>): () => void {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(handler as EventHandler<never>);
+    return () => set?.delete(handler as EventHandler<never>);
+  }
+
+  private emit<K extends keyof MessagingEventMap>(event: K, payload: MessagingEventMap[K]): void {
+    this.listeners.get(event)?.forEach((fn) => (fn as EventHandler<MessagingEventMap[K]>)(payload));
+  }
+
+  private setState(next: ConnectionState): void {
+    if (this.state !== next) {
+      this.state = next;
+      this.emit('stateChange', next);
+    }
+  }
+
+  // ---------- WebSocket Lifecycle ----------
+
+  async connect(): Promise<void> {
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    this.shouldReconnect = true;
+    this.attachBrowserListeners();
+    await this.openSocket();
+  }
+
+  disconnect(): void {
+    this.shouldReconnect = false;
+    this.detachBrowserListeners();
+    this.clearTimers();
+    this.rejectAllPendingAcks(new Error('client disconnected'));
+
+    if (this.ws) {
+      this.ws.onclose = null;
+      this.ws.onerror = null;
+      this.ws.onmessage = null;
+      this.ws.close(1000, 'client disconnect');
+      this.ws = null;
+    }
+    this.setState('disconnected');
+  }
+
+  private async openSocket(): Promise<void> {
+    this.clearTimers();
+    this.setState(this.hasConnectedOnce ? 'reconnecting' : 'connecting');
+
+    try {
+      // Exchange short-lived single-use WS ticket before upgrading.
+      const { ticket } = await this.request<WSTicketResponse>('POST', '/api/v1/ws/ticket');
+      if (!this.shouldReconnect) return;
+
+      const url = `${this.wsUrl}?ticket=${encodeURIComponent(ticket)}&device_id=${encodeURIComponent(this.deviceId)}`;
+      const ws = new WebSocket(url);
+      this.ws = ws;
+
+      ws.onmessage = (ev) => this.handleFrame(ev.data);
+      ws.onerror = () => {
+        // Let onclose drive the reconnect flow uniformly.
+      };
+      ws.onclose = () => {
+        if (this.ws === ws) {
+          this.ws = null;
+        }
+        this.stopHeartbeat();
+        this.rejectAllPendingAcks(new Error('websocket closed'));
+        if (this.shouldReconnect) {
+          this.scheduleReconnect();
+        } else {
+          this.setState('disconnected');
+        }
+      };
+    } catch {
+      if (this.shouldReconnect) {
+        this.scheduleReconnect();
+      }
+    }
+  }
+
+  private handleFrame(raw: string): void {
+    let frame: WSFrame;
+    try {
+      frame = JSON.parse(raw) as WSFrame;
+    } catch {
+      return;
+    }
+
+    switch (frame.type) {
+      case 'connection.ready': {
+        const data = frame.data as { connection_id: string; user_id: string; server_time: string };
+        const isReconnect = this.hasConnectedOnce;
+        this.hasConnectedOnce = true;
+        this.reconnectAttempts = 0;
+        this.setState('connected');
+        this.startHeartbeat();
+        this.emit('ready', { ...data, isReconnect });
+        break;
+      }
+
+      case 'message.ack': {
+        const ack = frame.data as {
+          message_id: string;
+          conversation_id: string;
+          sequence: number;
+          client_message_id?: string;
+        };
+        if (ack.client_message_id) {
+          const pending = this.pendingAcks.get(ack.client_message_id);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingAcks.delete(ack.client_message_id);
+            pending.resolve(ack);
+          }
+        }
+        break;
+      }
+
+      case 'message.new': {
+        const msg = frame.data as Message;
+        this.emit('messageNew', msg);
+        // Send delivered cursor confirmation per spec 8.6.
+        this.sendRawFrame({
+          type: 'message.delivered',
+          data: {
+            conversation_id: msg.conversation_id,
+            last_delivered_sequence: msg.sequence,
+          },
+        });
+        break;
+      }
+
+      case 'message.updated':
+        this.emit('messageUpdated', frame.data as Message);
+        break;
+
+      case 'message.deleted':
+        this.emit('messageDeleted', frame.data as { message_id: string; conversation_id: string; deleted_at: string });
+        break;
+
+      case 'error':
+        this.emit('error', frame.data as { message: string });
+        break;
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        this.reconnectNow();
+        return;
+      }
+      // Browser auto-responds to server RFC Ping frames; send lightweight keepalive probe to catch half-open sockets.
+      this.sendRawFrame({ type: 'ping', data: { ts: Date.now() } });
+    }, this.heartbeatIntervalMs);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    this.setState('reconnecting');
+    const baseDelay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), this.maxReconnectDelayMs);
+    const jitter = Math.floor(Math.random() * 500);
+    this.reconnectAttempts += 1;
+
+    this.reconnectTimer = setTimeout(() => {
+      void this.openSocket();
+    }, baseDelay + jitter);
+  }
+
+  private reconnectNow(): void {
+    this.clearTimers();
+    this.reconnectAttempts = 0;
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // Ignore close errors.
+      }
+      this.ws = null;
+    }
+    void this.openSocket();
+  }
+
+  private clearTimers(): void {
+    this.stopHeartbeat();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private sendRawFrame(frame: WSFrame): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    this.ws.send(JSON.stringify(frame));
+    return true;
+  }
+
+  // ---------- REST + Messaging Operations ----------
+
+  async createDirect(targetUserId: string, sharingPolicy: SharingPolicy = 'shared') {
+    return this.request<{ conversation_id: string; conversation_type: 'direct'; created: boolean }>(
+      'POST',
+      '/api/v1/conversations/direct',
+      { target_user_id: targetUserId, sharing_policy: sharingPolicy },
+    );
+  }
+
+  async createGroup(title: string, memberIds: string[]) {
+    return this.request<{ conversation_id: string; conversation_type: 'group' }>(
+      'POST',
+      '/api/v1/conversations/groups',
+      { title, member_ids: memberIds },
+    );
+  }
+
+  async listConversations(params?: { limit?: number; cursor?: string; type?: string }) {
+    const qs = new URLSearchParams();
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.cursor) qs.set('cursor', params.cursor);
+    if (params?.type) qs.set('type', params.type);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<{ items: Conversation[]; next_cursor: string }>('GET', `/api/v1/conversations${suffix}`);
+  }
+
+  async listMessages(
+    conversationId: string,
+    params?: { before_sequence?: number; after_sequence?: number; limit?: number },
+  ): Promise<Message[]> {
+    const qs = new URLSearchParams();
+    if (params?.before_sequence) qs.set('before_sequence', String(params.before_sequence));
+    if (params?.after_sequence) qs.set('after_sequence', String(params.after_sequence));
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await this.request<{ items: Message[] }>(
+      'GET',
+      `/api/v1/conversations/${conversationId}/messages${suffix}`,
+    );
+    return res.items ?? [];
+  }
+
+  /**
+   * Loops through GET /messages?after_sequence=... until all missed messages are fetched.
+   */
+  async syncMissedMessages(conversationId: string, afterSequence: number, pageSize = 100): Promise<Message[]> {
+    const collected: Message[] = [];
+    let cursor = afterSequence;
+
+    while (true) {
+      const batch = await this.listMessages(conversationId, {
+        after_sequence: cursor,
+        limit: pageSize,
+      });
+      if (batch.length === 0) break;
+
+      collected.push(...batch);
+      cursor = batch[batch.length - 1].sequence;
+      if (batch.length < pageSize) break;
+    }
+    return collected;
+  }
+
+  /**
+   * Sends via WebSocket when connected; falls back to REST with the same client_message_id for idempotency.
+   */
+  async sendMessage(payload: SendMessagePayload): Promise<{ message_id: string; conversation_id: string; sequence: number }> {
+    const clientMsgId = payload.client_message_id || this.generateUUID();
+    const body = {
+      client_message_id: clientMsgId,
+      message_type: payload.message_type,
+      content: payload.content,
+      reply_to: payload.reply_to ?? null,
+      attachments: payload.attachments ?? [],
+    };
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        return await this.sendViaWS(payload.conversation_id, body);
+      } catch {
+        // Fallback to REST with identical client_message_id so server deduplicates safely.
+      }
+    }
+
+    const msg = await this.request<Message>(
+      'POST',
+      `/api/v1/conversations/${payload.conversation_id}/messages`,
+      body,
+    );
+    return {
+      message_id: msg.message_id,
+      conversation_id: msg.conversation_id,
+      sequence: msg.sequence,
+    };
+  }
+
+  private sendViaWS(
+    conversationId: string,
+    body: {
+      client_message_id: string;
+      message_type: string;
+      content: Record<string, unknown>;
+      reply_to: string | null;
+      attachments: SendMessagePayload['attachments'];
+    },
+  ): Promise<{ message_id: string; conversation_id: string; sequence: number }> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingAcks.delete(body.client_message_id);
+        reject(new Error('ws message.ack timeout'));
+      }, 8_000);
+
+      this.pendingAcks.set(body.client_message_id, { resolve, reject, timer });
+      const sent = this.sendRawFrame({
+        type: 'message.send',
+        data: { conversation_id: conversationId, ...body },
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingAcks.delete(body.client_message_id);
+        reject(new Error('ws not open'));
+      }
+    });
+  }
+
+  async editMessage(messageId: string, content: Record<string, unknown>): Promise<Message> {
+    return this.request<Message>('PATCH', `/api/v1/messages/${messageId}`, { content });
+  }
+
+  async recallMessage(messageId: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/v1/messages/${messageId}`);
+  }
+
+  async markRead(conversationId: string, lastReadSequence: number): Promise<void> {
+    if (
+      this.sendRawFrame({
+        type: 'message.read',
+        data: { conversation_id: conversationId, last_read_sequence: lastReadSequence },
+      })
+    ) {
+      return;
+    }
+    await this.request<void>('POST', `/api/v1/conversations/${conversationId}/read`, {
+      last_read_sequence: lastReadSequence,
+    });
+  }
+
+  async getPresence(userId: string): Promise<Presence> {
+    return this.request<Presence>('GET', `/api/v1/users/${userId}/presence`);
+  }
+
+  // ---------- Internal Helpers ----------
+
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const token = await this.getToken();
+    const res = await fetch(`${this.baseUrl}${path}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-App-Key': this.appKey,
+        Authorization: `Bearer ${token}`,
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+    }
+    if (res.status === 204) {
+      return undefined as T;
+    }
+    return (await res.json()) as T;
+  }
+
+  private rejectAllPendingAcks(err: Error): void {
+    this.pendingAcks.forEach((p) => {
+      clearTimeout(p.timer);
+      p.reject(err);
+    });
+    this.pendingAcks.clear();
+  }
+
+  private attachBrowserListeners(): void {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', this.boundOnlineHandler);
+      document.addEventListener('visibilitychange', this.boundVisibilityHandler);
+    }
+  }
+
+  private detachBrowserListeners(): void {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', this.boundOnlineHandler);
+      document.removeEventListener('visibilitychange', this.boundVisibilityHandler);
+    }
+  }
+
+  private loadOrCreateDeviceId(): string {
+    const storageKey = 'mgl_messaging_device_id';
+    try {
+      const existing = localStorage.getItem(storageKey);
+      if (existing) return existing;
+      const created = this.generateUUID();
+      localStorage.setItem(storageKey, created);
+      return created;
+    } catch {
+      return this.generateUUID();
+    }
+  }
+
+  private generateUUID(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+    // Fallback for non-secure contexts
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+      const r = (Math.random() * 16) | 0;
+      const v = c === 'x' ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
+  }
+}

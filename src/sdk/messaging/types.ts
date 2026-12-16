@@ -1,0 +1,104 @@
+export type ConversationType = 'direct' | 'group' | 'channel';
+export type SharingPolicy = 'private' | 'shared';
+export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+
+export type DeliveryStatus = 'queued' | 'sending' | 'sent' | 'failed';
+
+export interface Attachment {
+  attachment_id?: string;
+  storage_file_id: string;
+  attachment_type: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface Conversation {
+  conversation_id: string;
+  app_scope: string;
+  conversation_type: ConversationType;
+  title?: string;
+  avatar_file_id?: string;
+  sharing_policy: SharingPolicy;
+  last_sequence: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  last_read_sequence?: number;
+  last_delivered_sequence?: number;
+}
+
+export interface Message {
+  message_id: string;
+  conversation_id: string;
+  sequence: number;
+  sender_id: string;
+  client_message_id?: string;
+  message_type: string;
+  content: Record<string, unknown>;
+  reply_to: string | null;
+  attachments: Attachment[];
+  created_at: string;
+  edited_at: string | null;
+  deleted_at: string | null;
+}
+
+export interface PendingMessage {
+  client_message_id: string;
+  conversation_id: string;
+  sender_id: string;
+  message_type: string;
+  content: Record<string, unknown>;
+  reply_to: string | null;
+  attachments: Attachment[];
+  created_at: string;
+  status: Exclude<DeliveryStatus, 'sent'>;
+  retry_count: number;
+  error?: string;
+}
+
+/** Unified message shape rendered by Vue components */
+export interface UIMessage extends Message {
+  delivery_status: DeliveryStatus;
+  error?: string;
+}
+
+export interface Presence {
+  user_id: string;
+  status: 'online' | 'offline' | 'away';
+  last_seen_at: string | null;
+}
+
+export interface SendMessagePayload {
+  conversation_id: string;
+  client_message_id?: string;
+  message_type: string;
+  content: Record<string, unknown>;
+  reply_to?: string | null;
+  attachments?: Attachment[];
+}
+
+export interface WSTicketResponse {
+  ticket: string;
+  expires_at: string;
+}
+
+export interface WSFrame<T = unknown> {
+  type: string;
+  data: T;
+}
+
+export interface MessagingClientOptions {
+  /** Base HTTP URL, e.g. "https://messaging.amjil.net" */
+  baseUrl: string;
+  /** Registered Amjil app key: "xamt" | "zangila" | "nomio" */
+  appKey: string;
+  /** Returns the current Amjil ID access token (supports async refresh) */
+  getToken: () => string | Promise<string>;
+  /** Optional current user UUID for optimistic rendering before first WS ready frame */
+  currentUserId?: string;
+  /** Optional stable device ID; defaults to a persisted UUID in localStorage */
+  deviceId?: string;
+  /** Heartbeat check interval in ms (default: 25000) */
+  heartbeatIntervalMs?: number;
+  /** Max reconnect backoff delay in ms (default: 30000) */
+  maxReconnectDelayMs?: number;
+}

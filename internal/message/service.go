@@ -1,0 +1,585 @@
+package message
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"mgl-messaging/internal/model"
+)
+
+var (
+	ErrForbidden    = errors.New("forbidden")
+	ErrNotFound     = errors.New("not found")
+	ErrInvalidInput = errors.New("invalid input")
+)
+
+// Dispatcher decouples message persistence from WebSocket delivery.
+type Dispatcher interface {
+	DispatchToUsers(userIDs []uuid.UUID, appScope, sharingPolicy string, frame model.WSFrame)
+}
+
+type Service struct {
+	db         *pgxpool.Pool
+	dispatcher Dispatcher
+}
+
+func NewService(db *pgxpool.Pool, dispatcher Dispatcher) *Service {
+	return &Service{db: db, dispatcher: dispatcher}
+}
+
+type SendInput struct {
+	ConversationID  uuid.UUID
+	ClientMessageID string
+	MessageType     string
+	Content         json.RawMessage
+	ReplyTo         *uuid.UUID
+	Attachments     []AttachmentInput
+}
+
+type AttachmentInput struct {
+	StorageFileID  uuid.UUID       `json:"storage_file_id"`
+	AttachmentType string          `json:"attachment_type"`
+	Metadata       json.RawMessage `json:"metadata,omitempty"`
+}
+
+func (s *Service) Send(ctx context.Context, p model.Principal, in SendInput) (*model.Message, error) {
+	if in.ClientMessageID == "" || in.MessageType == "" {
+		return nil, ErrInvalidInput
+	}
+	if len(in.Content) == 0 {
+		in.Content = json.RawMessage(`{}`)
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	// Lock conversation row to serialize sequence allocation safely.
+	var appScope, sharingPolicy string
+	var lastSeq int64
+	err = tx.QueryRow(ctx, `
+		SELECT app_scope, sharing_policy, last_sequence
+		FROM conversations
+		WHERE conversation_id = $1 AND archived_at IS NULL
+		FOR UPDATE
+	`, in.ConversationID).Scan(&appScope, &sharingPolicy, &lastSeq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if appScope != p.AppKey && sharingPolicy != "shared" {
+		return nil, ErrForbidden
+	}
+
+	// Verify active membership.
+	var memberExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM conversation_members
+			WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL
+		)
+	`, in.ConversationID, p.UserID).Scan(&memberExists); err != nil {
+		return nil, err
+	}
+	if !memberExists {
+		return nil, ErrForbidden
+	}
+
+	// Idempotency check: return existing message without bumping sequence.
+	var existing model.Message
+	err = tx.QueryRow(ctx, `
+		SELECT message_id, conversation_id, sequence, sender_id, client_message_id,
+		       message_type, content, reply_to, created_at, edited_at, deleted_at
+		FROM messages
+		WHERE sender_id = $1 AND client_message_id = $2
+	`, p.UserID, in.ClientMessageID).Scan(
+		&existing.MessageID, &existing.ConversationID, &existing.Sequence,
+		&existing.SenderID, &existing.ClientMessageID, &existing.MessageType,
+		&existing.Content, &existing.ReplyTo, &existing.CreatedAt,
+		&existing.EditedAt, &existing.DeletedAt,
+	)
+	if err == nil {
+		existing.Attachments = []model.Attachment{}
+		return &existing, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+
+	// Validate reply target belongs to the same conversation.
+	if in.ReplyTo != nil {
+		var replyValid bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM messages WHERE message_id = $1 AND conversation_id = $2
+			)
+		`, *in.ReplyTo, in.ConversationID).Scan(&replyValid); err != nil || !replyValid {
+			return nil, ErrInvalidInput
+		}
+	}
+
+	nextSeq := lastSeq + 1
+	if _, err := tx.Exec(ctx, `
+		UPDATE conversations SET last_sequence = $1, updated_at = NOW()
+		WHERE conversation_id = $2
+	`, nextSeq, in.ConversationID); err != nil {
+		return nil, err
+	}
+
+	msg := &model.Message{
+		MessageID:       uuid.New(),
+		ConversationID:  in.ConversationID,
+		Sequence:        nextSeq,
+		SenderID:        p.UserID,
+		ClientMessageID: in.ClientMessageID,
+		MessageType:     in.MessageType,
+		Content:         in.Content,
+		ReplyTo:         in.ReplyTo,
+		Attachments:     make([]model.Attachment, 0, len(in.Attachments)),
+	}
+
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO messages (message_id, conversation_id, sequence, sender_id, client_message_id, message_type, content, reply_to)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		RETURNING created_at
+	`, msg.MessageID, msg.ConversationID, msg.Sequence, msg.SenderID,
+		msg.ClientMessageID, msg.MessageType, msg.Content, msg.ReplyTo,
+	).Scan(&msg.CreatedAt); err != nil {
+		return nil, err
+	}
+
+	for _, att := range in.Attachments {
+		if att.StorageFileID == uuid.Nil {
+			continue
+		}
+		meta := att.Metadata
+		if len(meta) == 0 {
+			meta = json.RawMessage(`{}`)
+		}
+		attID := uuid.New()
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO message_attachments (attachment_id, message_id, storage_file_id, attachment_type, metadata)
+			VALUES ($1, $2, $3, $4, $5)
+		`, attID, msg.MessageID, att.StorageFileID, att.AttachmentType, meta); err != nil {
+			return nil, err
+		}
+		msg.Attachments = append(msg.Attachments, model.Attachment{
+			AttachmentID:   attID,
+			StorageFileID:  att.StorageFileID,
+			AttachmentType: att.AttachmentType,
+			Metadata:       meta,
+		})
+	}
+
+	// Write message.created into Outbox within the same transaction.
+	eventPayload, _ := json.Marshal(map[string]any{
+		"message_id":      msg.MessageID,
+		"conversation_id": msg.ConversationID,
+		"sequence":        msg.Sequence,
+		"sender_id":       msg.SenderID,
+		"app_scope":       appScope,
+		"message_type":    msg.MessageType,
+		"created_at":      msg.CreatedAt.UTC().Format(time.RFC3339),
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO outbox_events (event_id, event_type, aggregate_type, aggregate_id, payload)
+		VALUES ($1, 'message.created', 'message', $2, $3)
+	`, uuid.New(), msg.MessageID, eventPayload); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	// Realtime push is best-effort and never blocks persistence.
+	if s.dispatcher != nil {
+		memberIDs, err := s.activeMemberIDs(ctx, in.ConversationID)
+		if err == nil {
+			s.dispatcher.DispatchToUsers(memberIDs, appScope, sharingPolicy, model.WSFrame{
+				Type: "message.new",
+				Data: msg,
+			})
+		}
+	}
+	return msg, nil
+}
+
+func (s *Service) List(ctx context.Context, p model.Principal, convID uuid.UUID, beforeSeq, afterSeq int64, limit int) ([]model.Message, error) {
+	if err := s.ensureAccess(ctx, p, convID); err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+
+	var rows pgx.Rows
+	var err error
+	switch {
+	case afterSeq > 0:
+		// Catch-up sync after reconnect: ascending order.
+		rows, err = s.db.Query(ctx, `
+			SELECT message_id, conversation_id, sequence, sender_id, client_message_id, message_type,
+			       content, reply_to, created_at, edited_at, deleted_at
+			FROM messages
+			WHERE conversation_id = $1 AND sequence > $2
+			ORDER BY sequence ASC
+			LIMIT $3
+		`, convID, afterSeq, limit)
+	case beforeSeq > 0:
+		rows, err = s.db.Query(ctx, `
+			SELECT message_id, conversation_id, sequence, sender_id, client_message_id, message_type,
+			       content, reply_to, created_at, edited_at, deleted_at
+			FROM messages
+			WHERE conversation_id = $1 AND sequence < $2
+			ORDER BY sequence DESC
+			LIMIT $3
+		`, convID, beforeSeq, limit)
+	default:
+		rows, err = s.db.Query(ctx, `
+			SELECT message_id, conversation_id, sequence, sender_id, client_message_id, message_type,
+			       content, reply_to, created_at, edited_at, deleted_at
+			FROM messages
+			WHERE conversation_id = $1
+			ORDER BY sequence DESC
+			LIMIT $2
+		`, convID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	msgs := make([]model.Message, 0)
+	msgIDs := make([]uuid.UUID, 0)
+	for rows.Next() {
+		var m model.Message
+		if err := rows.Scan(
+			&m.MessageID, &m.ConversationID, &m.Sequence, &m.SenderID, &m.ClientMessageID,
+			&m.MessageType, &m.Content, &m.ReplyTo, &m.CreatedAt, &m.EditedAt, &m.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		// Only expose client_message_id to the original sender for local outbox reconciliation.
+		if m.SenderID != p.UserID {
+			m.ClientMessageID = ""
+		}
+		if m.DeletedAt != nil {
+			// Mask recalled message content in API responses.
+			m.Content = json.RawMessage(`{}`)
+		}
+		m.Attachments = []model.Attachment{}
+		msgs = append(msgs, m)
+		msgIDs = append(msgIDs, m.MessageID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Batch-load attachments for returned messages.
+	if len(msgIDs) > 0 {
+		attMap, err := s.loadAttachments(ctx, msgIDs)
+		if err != nil {
+			return nil, err
+		}
+		for i := range msgs {
+			if msgs[i].DeletedAt == nil {
+				if atts, ok := attMap[msgs[i].MessageID]; ok {
+					msgs[i].Attachments = atts
+				}
+			}
+		}
+	}
+	return msgs, nil
+}
+
+func (s *Service) Edit(ctx context.Context, p model.Principal, msgID uuid.UUID, content json.RawMessage) (*model.Message, error) {
+	if len(content) == 0 {
+		return nil, ErrInvalidInput
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var m model.Message
+	var appScope, sharingPolicy string
+	err = tx.QueryRow(ctx, `
+		SELECT m.message_id, m.conversation_id, m.sequence, m.sender_id, m.message_type,
+		       m.reply_to, m.created_at, c.app_scope, c.sharing_policy
+		FROM messages m
+		JOIN conversations c ON c.conversation_id = m.conversation_id
+		WHERE m.message_id = $1 AND m.deleted_at IS NULL
+		FOR UPDATE
+	`, msgID).Scan(
+		&m.MessageID, &m.ConversationID, &m.Sequence, &m.SenderID, &m.MessageType,
+		&m.ReplyTo, &m.CreatedAt, &appScope, &sharingPolicy,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if m.SenderID != p.UserID || (appScope != p.AppKey && sharingPolicy != "shared") {
+		return nil, ErrForbidden
+	}
+
+	var editedAt time.Time
+	if err := tx.QueryRow(ctx, `
+		UPDATE messages SET content = $1, edited_at = NOW()
+		WHERE message_id = $2
+		RETURNING edited_at
+	`, content, msgID).Scan(&editedAt); err != nil {
+		return nil, err
+	}
+	m.Content = content
+	m.EditedAt = &editedAt
+	m.Attachments = []model.Attachment{}
+
+	payload, _ := json.Marshal(map[string]any{
+		"message_id":      m.MessageID,
+		"conversation_id": m.ConversationID,
+		"sender_id":       m.SenderID,
+		"edited_at":       editedAt.UTC().Format(time.RFC3339),
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO outbox_events (event_id, event_type, aggregate_type, aggregate_id, payload)
+		VALUES ($1, 'message.updated', 'message', $2, $3)
+	`, uuid.New(), m.MessageID, payload); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	if s.dispatcher != nil {
+		if members, err := s.activeMemberIDs(ctx, m.ConversationID); err == nil {
+			s.dispatcher.DispatchToUsers(members, appScope, sharingPolicy, model.WSFrame{
+				Type: "message.updated",
+				Data: &m,
+			})
+		}
+	}
+	return &m, nil
+}
+
+func (s *Service) Recall(ctx context.Context, p model.Principal, msgID uuid.UUID) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var convID, senderID uuid.UUID
+	var appScope, sharingPolicy string
+	err = tx.QueryRow(ctx, `
+		SELECT m.conversation_id, m.sender_id, c.app_scope, c.sharing_policy
+		FROM messages m
+		JOIN conversations c ON c.conversation_id = m.conversation_id
+		WHERE m.message_id = $1 AND m.deleted_at IS NULL
+		FOR UPDATE
+	`, msgID).Scan(&convID, &senderID, &appScope, &sharingPolicy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if senderID != p.UserID || (appScope != p.AppKey && sharingPolicy != "shared") {
+		return ErrForbidden
+	}
+
+	var deletedAt time.Time
+	if err := tx.QueryRow(ctx, `
+		UPDATE messages SET deleted_at = NOW() WHERE message_id = $1 RETURNING deleted_at
+	`, msgID).Scan(&deletedAt); err != nil {
+		return err
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"message_id":      msgID,
+		"conversation_id": convID,
+		"sender_id":       senderID,
+		"deleted_at":      deletedAt.UTC().Format(time.RFC3339),
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO outbox_events (event_id, event_type, aggregate_type, aggregate_id, payload)
+		VALUES ($1, 'message.deleted', 'message', $2, $3)
+	`, uuid.New(), msgID, payload); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+
+	if s.dispatcher != nil {
+		if members, err := s.activeMemberIDs(ctx, convID); err == nil {
+			s.dispatcher.DispatchToUsers(members, appScope, sharingPolicy, model.WSFrame{
+				Type: "message.deleted",
+				Data: map[string]any{
+					"message_id":      msgID,
+					"conversation_id": convID,
+					"deleted_at":      deletedAt,
+				},
+			})
+		}
+	}
+	return nil
+}
+
+func (s *Service) MarkRead(ctx context.Context, p model.Principal, convID uuid.UUID, seq int64) error {
+	return s.updateCursor(ctx, p, convID, seq, true)
+}
+
+func (s *Service) MarkDelivered(ctx context.Context, p model.Principal, convID uuid.UUID, seq int64) error {
+	return s.updateCursor(ctx, p, convID, seq, false)
+}
+
+func (s *Service) updateCursor(ctx context.Context, p model.Principal, convID uuid.UUID, seq int64, isRead bool) error {
+	if seq < 0 {
+		return ErrInvalidInput
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var maxSeq int64
+	var appScope, sharingPolicy string
+	err = tx.QueryRow(ctx, `
+		SELECT c.last_sequence, c.app_scope, c.sharing_policy
+		FROM conversations c
+		JOIN conversation_members m ON m.conversation_id = c.conversation_id
+		WHERE c.conversation_id = $1 AND m.user_id = $2 AND m.left_at IS NULL
+	`, convID, p.UserID).Scan(&maxSeq, &appScope, &sharingPolicy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrForbidden
+	}
+	if err != nil {
+		return err
+	}
+	if appScope != p.AppKey && sharingPolicy != "shared" {
+		return ErrForbidden
+	}
+	if seq > maxSeq {
+		return ErrInvalidInput
+	}
+
+	if isRead {
+		_, err = tx.Exec(ctx, `
+			UPDATE conversation_members
+			SET last_read_sequence = GREATEST(last_read_sequence, $1),
+			    last_delivered_sequence = GREATEST(last_delivered_sequence, $1)
+			WHERE conversation_id = $2 AND user_id = $3
+		`, seq, convID, p.UserID)
+		if err != nil {
+			return err
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"conversation_id":    convID,
+			"user_id":            p.UserID,
+			"last_read_sequence": seq,
+		})
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO outbox_events (event_id, event_type, aggregate_type, aggregate_id, payload)
+			VALUES ($1, 'message.read', 'conversation', $2, $3)
+		`, uuid.New(), convID, payload); err != nil {
+			return err
+		}
+	} else {
+		_, err = tx.Exec(ctx, `
+			UPDATE conversation_members
+			SET last_delivered_sequence = GREATEST(last_delivered_sequence, $1)
+			WHERE conversation_id = $2 AND user_id = $3
+		`, seq, convID, p.UserID)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Service) ensureAccess(ctx context.Context, p model.Principal, convID uuid.UUID) error {
+	var ok bool
+	err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM conversations c
+			JOIN conversation_members m ON m.conversation_id = c.conversation_id
+			WHERE c.conversation_id = $1
+			  AND m.user_id = $2
+			  AND m.left_at IS NULL
+			  AND c.archived_at IS NULL
+			  AND (c.app_scope = $3 OR c.sharing_policy = 'shared')
+		)
+	`, convID, p.UserID, p.AppKey).Scan(&ok)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrForbidden
+	}
+	return nil
+}
+
+func (s *Service) activeMemberIDs(ctx context.Context, convID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT user_id FROM conversation_members
+		WHERE conversation_id = $1 AND left_at IS NULL
+	`, convID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []uuid.UUID
+	for rows.Next() {
+		var uid uuid.UUID
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		ids = append(ids, uid)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Service) loadAttachments(ctx context.Context, msgIDs []uuid.UUID) (map[uuid.UUID][]model.Attachment, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT attachment_id, message_id, storage_file_id, attachment_type, metadata
+		FROM message_attachments
+		WHERE message_id = ANY($1)
+	`, msgIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[uuid.UUID][]model.Attachment)
+	for rows.Next() {
+		var msgID uuid.UUID
+		var a model.Attachment
+		if err := rows.Scan(&a.AttachmentID, &msgID, &a.StorageFileID, &a.AttachmentType, &a.Metadata); err != nil {
+			return nil, err
+		}
+		result[msgID] = append(result[msgID], a)
+	}
+	return result, rows.Err()
+}

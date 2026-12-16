@@ -1,24 +1,48 @@
-.DS_Store
-.nrepl-port
-hs_err_pid*.log
-.cpcache/
-target
-log/
-.shadow-cljs/
-node_modules/
-modules/
+# Binaries
+bin/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+mgl-messaging
+/server
+/cmd/server/server
 
-# IntelliJ
-*.iml
+# Go workspace / coverage
+vendor/
+coverage.out
+coverage.html
+*.coverprofile
+profile.cov
+
+# Dependency / module cache (local)
+.go/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# IDE / editor
 .idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
 
-# clj-kondo
-.clj-kondo/.cache/
-.calva/output-window/
-.lsp/.cache/
+# Debug / logs
+debug
+*.log
+tmp/
+temp/
 
-# ClojureDart
-.cpcache/
-.clojuredart/
-lib/cljd-out/
-test/cljd-out/
+# TypeScript SDK (if local tooling is added later)
+node_modules/
+*.tsbuildinfo
