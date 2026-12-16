@@ -41,22 +41,27 @@ export class OfflineOutbox {
   }
 
   async put(item: PendingMessage): Promise<void> {
-    this.memoryFallback.set(item.client_message_id, item);
+    // Strip Vue reactive Proxies before persisting to IndexedDB to avoid DataCloneError.
+    const plain = clonePlain(item);
+    this.memoryFallback.set(plain.client_message_id, plain);
     const db = await this.openDB();
     if (!db) return;
 
     await new Promise<void>((resolve) => {
       try {
         const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).put(item);
+        tx.objectStore(STORE_NAME).put(plain);
         tx.oncomplete = () => resolve();
         tx.onerror = () => {
-          // Graceful fallback on QuotaExceededError or storage errors.
-          this.useMemoryOnly = true;
+          if (isStorageFallbackError(tx.error)) {
+            this.useMemoryOnly = true;
+          }
           resolve();
         };
-      } catch {
-        this.useMemoryOnly = true;
+      } catch (err) {
+        if (isStorageFallbackError(err)) {
+          this.useMemoryOnly = true;
+        }
         resolve();
       }
     });
@@ -118,4 +123,13 @@ export class OfflineOutbox {
     }
     return all;
   }
+}
+
+function clonePlain<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function isStorageFallbackError(err: unknown): boolean {
+  const name = (err as { name?: string } | null)?.name;
+  return name === 'QuotaExceededError' || name === 'InvalidStateError' || name === 'UnknownError';
 }

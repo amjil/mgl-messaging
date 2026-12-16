@@ -20,7 +20,7 @@ export type {
   WSTicketResponse,
 } from './types';
 
-export { MessagingClient } from './client';
+export { MessagingClient, MessagingError } from './client';
 export type { MessagingEventMap } from './client';
 
 export { OfflineOutbox } from './outbox';

@@ -180,14 +180,16 @@ func (h *Hub) GetPresence(ctx context.Context, userID uuid.UUID) (*model.Presenc
 		return &model.Presence{UserID: userID, Status: "online"}, nil
 	}
 
-	var p model.Presence
-	p.UserID = userID
-	p.Status = "offline"
+	// Single-instance truth: no active socket in memory always means offline.
+	p := &model.Presence{
+		UserID: userID,
+		Status: "offline",
+	}
 	_ = h.db.QueryRow(ctx,
-		`SELECT status, last_seen_at FROM user_presence WHERE user_id = $1`,
+		`SELECT last_seen_at FROM user_presence WHERE user_id = $1`,
 		userID,
-	).Scan(&p.Status, &p.LastSeenAt)
-	return &p, nil
+	).Scan(&p.LastSeenAt)
+	return p, nil
 }
 
 func (h *Hub) updatePresence(userID uuid.UUID, status string) {
@@ -295,7 +297,7 @@ func (h *Hub) handleInbound(c *Client, raw []byte) {
 			Attachments     []message.AttachmentInput `json:"attachments"`
 		}
 		if err := json.Unmarshal(env.Data, &req); err != nil {
-			h.sendError(c, "invalid message.send payload")
+			h.sendError(c, "invalid message.send payload", "", true)
 			return
 		}
 		msg, err := h.msgSvc.Send(ctx, c.Principal, message.SendInput{
@@ -307,7 +309,7 @@ func (h *Hub) handleInbound(c *Client, raw []byte) {
 			Attachments:     req.Attachments,
 		})
 		if err != nil {
-			h.sendError(c, err.Error())
+			h.sendError(c, err.Error(), req.ClientMessageID, isPermanentMessageErr(err))
 			return
 		}
 		h.enqueue(c, model.WSFrame{
@@ -340,9 +342,22 @@ func (h *Hub) handleInbound(c *Client, raw []byte) {
 	}
 }
 
-func (h *Hub) sendError(c *Client, msg string) {
+func (h *Hub) sendError(c *Client, msg, clientMessageID string, permanent bool) {
+	data := map[string]any{
+		"message":   msg,
+		"permanent": permanent,
+	}
+	if clientMessageID != "" {
+		data["client_message_id"] = clientMessageID
+	}
 	h.enqueue(c, model.WSFrame{
 		Type: "error",
-		Data: map[string]string{"message": msg},
+		Data: data,
 	})
+}
+
+func isPermanentMessageErr(err error) bool {
+	return errors.Is(err, message.ErrForbidden) ||
+		errors.Is(err, message.ErrInvalidInput) ||
+		errors.Is(err, message.ErrNotFound)
 }

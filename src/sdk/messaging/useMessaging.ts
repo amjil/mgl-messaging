@@ -243,7 +243,7 @@ export function useMessaging(options: MessagingClientOptions) {
             message_id: ack.message_id,
             conversation_id: ack.conversation_id,
             sequence: ack.sequence,
-            sender_id: item.sender_id,
+            sender_id: item.sender_id || currentUserId.value,
             client_message_id: item.client_message_id,
             message_type: item.message_type,
             content: item.content,
@@ -261,11 +261,12 @@ export function useMessaging(options: MessagingClientOptions) {
       const errMsg = err instanceof Error ? err.message : 'send failed';
       item.retry_count += 1;
 
-      const isPermanentClientErr =
-        /^HTTP 4\d\d/.test(errMsg) && !errMsg.startsWith('HTTP 408') && !errMsg.startsWith('HTTP 429');
+      const isPermanentErr =
+        Boolean((err as { permanent?: boolean } | null)?.permanent) ||
+        (/^HTTP 4\d\d/.test(errMsg) && !errMsg.startsWith('HTTP 408') && !errMsg.startsWith('HTTP 429'));
       const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
 
-      if (isPermanentClientErr || (!isOffline && item.retry_count >= MAX_AUTO_RETRIES)) {
+      if (isPermanentErr || (!isOffline && item.retry_count >= MAX_AUTO_RETRIES)) {
         item.status = 'failed';
         item.error = errMsg;
       } else {
@@ -302,6 +303,18 @@ export function useMessaging(options: MessagingClientOptions) {
 
   const offReady = client.on('ready', ({ user_id, isReconnect }) => {
     currentUserId.value = user_id;
+
+    // Backfill sender_id for messages queued offline before initial auth ready.
+    const touchedConvs = new Set<string>();
+    pendingIndex.forEach((item) => {
+      if (!item.sender_id) {
+        item.sender_id = user_id;
+        void outbox.put(item);
+        touchedConvs.add(item.conversation_id);
+      }
+    });
+    touchedConvs.forEach((cid) => rebuildConversationList(cid));
+
     if (isReconnect) {
       void syncAllLoadedConversations();
     }
@@ -493,6 +506,30 @@ export function useMessaging(options: MessagingClientOptions) {
     return sendOptimistic(convId, 'text', { text }, { replyTo });
   }
 
+  async function editMessage(messageId: string, content: Record<string, unknown>): Promise<Message> {
+    const updated = await client.editMessage(messageId, content);
+    upsertConfirmedMessages(updated.conversation_id, [updated]);
+    return updated;
+  }
+
+  async function recallMessage(convId: string, messageId: string): Promise<void> {
+    await client.recallMessage(messageId);
+    const existing = confirmedIndex.get(convId)?.get(messageId);
+    if (existing) {
+      upsertConfirmedMessages(convId, [
+        { ...existing, content: {}, attachments: [], deleted_at: new Date().toISOString() },
+      ]);
+    }
+  }
+
+  async function markRead(convId: string, lastReadSequence: number): Promise<void> {
+    await client.markRead(convId, lastReadSequence);
+    const conv = conversations.value.find((c) => c.conversation_id === convId);
+    if (conv && lastReadSequence > (conv.last_read_sequence ?? 0)) {
+      conv.last_read_sequence = lastReadSequence;
+    }
+  }
+
   async function retryMessage(clientMessageId: string): Promise<void> {
     const item = pendingIndex.get(clientMessageId);
     if (!item) return;
@@ -549,6 +586,9 @@ export function useMessaging(options: MessagingClientOptions) {
     getMyRole,
     sendOptimistic,
     sendText,
+    editMessage,
+    recallMessage,
+    markRead,
     retryMessage,
     removePendingMessage,
     flushOutbox,

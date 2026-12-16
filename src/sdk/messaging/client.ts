@@ -1,7 +1,7 @@
 import type {
   Conversation,
-  ConnectionState,
   ConversationMember,
+  ConnectionState,
   MemberAddedEvent,
   MemberRemovedEvent,
   MemberRole,
@@ -17,6 +17,16 @@ import type {
 
 type EventHandler<T = unknown> = (payload: T) => void;
 
+export class MessagingError extends Error {
+  readonly permanent: boolean;
+
+  constructor(message: string, permanent = false) {
+    super(message);
+    this.name = 'MessagingError';
+    this.permanent = permanent;
+  }
+}
+
 export interface MessagingEventMap {
   stateChange: ConnectionState;
   ready: { connection_id: string; user_id: string; server_time: string; isReconnect: boolean };
@@ -26,7 +36,7 @@ export interface MessagingEventMap {
   memberAdded: MemberAddedEvent;
   memberRemoved: MemberRemovedEvent;
   memberRoleUpdated: MemberRoleUpdatedEvent;
-  error: { message: string };
+  error: { message: string; client_message_id?: string; permanent?: boolean };
 }
 
 interface PendingAck {
@@ -42,15 +52,18 @@ export class MessagingClient {
   private readonly getToken: () => string | Promise<string>;
   private readonly deviceId: string;
   private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
   private readonly maxReconnectDelayMs: number;
 
   private ws: WebSocket | null = null;
   private state: ConnectionState = 'disconnected';
   private shouldReconnect = false;
   private hasConnectedOnce = false;
+  private connectSeq = 0;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingAcks = new Map<string, PendingAck>();
   private listeners = new Map<keyof MessagingEventMap, Set<EventHandler<never>>>();
 
@@ -64,6 +77,7 @@ export class MessagingClient {
     this.getToken = options.getToken;
     this.deviceId = options.deviceId || this.loadOrCreateDeviceId();
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 25_000;
+    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 10_000;
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30_000;
 
     this.boundOnlineHandler = () => {
@@ -72,7 +86,11 @@ export class MessagingClient {
       }
     };
     this.boundVisibilityHandler = () => {
-      if (document.visibilityState === 'visible' && this.shouldReconnect && this.ws?.readyState !== WebSocket.OPEN) {
+      if (document.visibilityState !== 'visible' || !this.shouldReconnect) return;
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        // Probe immediately on tab resume to catch half-open sockets after OS sleep.
+        this.sendPing();
+      } else {
         this.reconnectNow();
       }
     };
@@ -101,7 +119,7 @@ export class MessagingClient {
     }
   }
 
-  // ---------- WebSocket Lifecycle ----------
+  // ---------- WebSocket Lifecycle & Zombie Detection ----------
 
   async connect(): Promise<void> {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
@@ -115,28 +133,24 @@ export class MessagingClient {
 
   disconnect(): void {
     this.shouldReconnect = false;
+    this.connectSeq += 1;
     this.detachBrowserListeners();
     this.clearTimers();
     this.rejectAllPendingAcks(new Error('client disconnected'));
-
-    if (this.ws) {
-      this.ws.onclose = null;
-      this.ws.onerror = null;
-      this.ws.onmessage = null;
-      this.ws.close(1000, 'client disconnect');
-      this.ws = null;
-    }
+    this.closeCurrentSocket(1000, 'client disconnect');
     this.setState('disconnected');
   }
 
   private async openSocket(): Promise<void> {
+    const seq = ++this.connectSeq;
     this.clearTimers();
     this.setState(this.hasConnectedOnce ? 'reconnecting' : 'connecting');
 
     try {
       // Exchange short-lived single-use WS ticket before upgrading.
       const { ticket } = await this.request<WSTicketResponse>('POST', '/api/v1/ws/ticket');
-      if (!this.shouldReconnect) return;
+      // Abort if disconnect() or a newer reconnectNow() superseded this attempt.
+      if (!this.shouldReconnect || seq !== this.connectSeq) return;
 
       const url = `${this.wsUrl}?ticket=${encodeURIComponent(ticket)}&device_id=${encodeURIComponent(this.deviceId)}`;
       const ws = new WebSocket(url);
@@ -147,9 +161,8 @@ export class MessagingClient {
         // Let onclose drive the reconnect flow uniformly.
       };
       ws.onclose = () => {
-        if (this.ws === ws) {
-          this.ws = null;
-        }
+        if (this.ws !== ws) return;
+        this.ws = null;
         this.stopHeartbeat();
         this.rejectAllPendingAcks(new Error('websocket closed'));
         if (this.shouldReconnect) {
@@ -159,7 +172,7 @@ export class MessagingClient {
         }
       };
     } catch {
-      if (this.shouldReconnect) {
+      if (this.shouldReconnect && seq === this.connectSeq) {
         this.scheduleReconnect();
       }
     }
@@ -173,6 +186,9 @@ export class MessagingClient {
       return;
     }
 
+    // Any valid server frame proves the connection is alive; cancel pending pong timeout.
+    this.clearPongTimer();
+
     switch (frame.type) {
       case 'connection.ready': {
         const data = frame.data as { connection_id: string; user_id: string; server_time: string };
@@ -184,6 +200,10 @@ export class MessagingClient {
         this.emit('ready', { ...data, isReconnect });
         break;
       }
+
+      case 'pong':
+        // Keepalive acknowledged; pongTimer already cleared above.
+        break;
 
       case 'message.ack': {
         const ack = frame.data as {
@@ -237,29 +257,68 @@ export class MessagingClient {
         this.emit('memberRoleUpdated', frame.data as MemberRoleUpdatedEvent);
         break;
 
-      case 'pong':
-        // Server keepalive reply; no-op unless RTT metrics are needed.
+      case 'error': {
+        const errData = frame.data as {
+          message: string;
+          client_message_id?: string;
+          permanent?: boolean;
+        };
+        if (errData.client_message_id) {
+          const pending = this.pendingAcks.get(errData.client_message_id);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingAcks.delete(errData.client_message_id);
+            pending.reject(new MessagingError(errData.message, Boolean(errData.permanent)));
+          }
+        }
+        this.emit('error', errData);
         break;
-
-      case 'error':
-        this.emit('error', frame.data as { message: string });
-        break;
+      }
     }
   }
 
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.heartbeatTimer = setInterval(() => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        this.reconnectNow();
-        return;
-      }
-      // Browser auto-responds to server RFC Ping frames; send lightweight keepalive probe to catch half-open sockets.
-      this.sendRawFrame({ type: 'ping', data: { ts: Date.now() } });
+      this.sendPing();
     }, this.heartbeatIntervalMs);
   }
 
+  private sendPing(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.reconnectNow();
+      return;
+    }
+    // Avoid stacking duplicate pong timers if a probe is already in flight.
+    if (this.pongTimer) {
+      return;
+    }
+
+    const activeWs = this.ws;
+    const sent = this.sendRawFrame({ type: 'ping', data: { ts: Date.now() } });
+    if (!sent) {
+      this.reconnectNow();
+      return;
+    }
+
+    this.pongTimer = setTimeout(() => {
+      this.pongTimer = null;
+      // Treat the socket as a zombie if no pong or server frame arrived within timeout.
+      if (this.ws === activeWs && this.shouldReconnect) {
+        this.reconnectNow('pong timeout');
+      }
+    }, this.heartbeatTimeoutMs);
+  }
+
+  private clearPongTimer(): void {
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
+    }
+  }
+
   private stopHeartbeat(): void {
+    this.clearPongTimer();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -277,18 +336,29 @@ export class MessagingClient {
     }, baseDelay + jitter);
   }
 
-  private reconnectNow(): void {
+  private reconnectNow(reason = 'manual reconnect'): void {
     this.clearTimers();
     this.reconnectAttempts = 0;
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // Ignore close errors.
-      }
-      this.ws = null;
-    }
+    this.rejectAllPendingAcks(new Error(`websocket reconnecting: ${reason}`));
+    this.closeCurrentSocket(4000, reason);
     void this.openSocket();
+  }
+
+  private closeCurrentSocket(code?: number, reason?: string): void {
+    const oldWs = this.ws;
+    this.ws = null;
+    if (!oldWs) return;
+
+    // Detach handlers first so async onclose does not interfere with a newly opened socket.
+    oldWs.onopen = null;
+    oldWs.onmessage = null;
+    oldWs.onerror = null;
+    oldWs.onclose = null;
+    try {
+      oldWs.close(code, reason);
+    } catch {
+      // Ignore close errors on already-broken sockets.
+    }
   }
 
   private clearTimers(): void {
@@ -303,8 +373,12 @@ export class MessagingClient {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return false;
     }
-    this.ws.send(JSON.stringify(frame));
-    return true;
+    try {
+      this.ws.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // ---------- REST + Messaging Operations ----------
@@ -332,6 +406,36 @@ export class MessagingClient {
     if (params?.type) qs.set('type', params.type);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.request<{ items: Conversation[]; next_cursor: string }>('GET', `/api/v1/conversations${suffix}`);
+  }
+
+  async listMembers(conversationId: string): Promise<ConversationMember[]> {
+    const res = await this.request<{ items: ConversationMember[] }>(
+      'GET',
+      `/api/v1/conversations/${conversationId}/members`,
+    );
+    return res.items ?? [];
+  }
+
+  async addMembers(conversationId: string, userIds: string[]): Promise<void> {
+    await this.request<void>('POST', `/api/v1/conversations/${conversationId}/members`, {
+      user_ids: userIds,
+    });
+  }
+
+  async removeMember(conversationId: string, userId: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/v1/conversations/${conversationId}/members/${userId}`);
+  }
+
+  async updateMemberRole(
+    conversationId: string,
+    userId: string,
+    role: MemberRole,
+  ): Promise<{ conversation_id: string; user_id: string; role: MemberRole }> {
+    return this.request<{ conversation_id: string; user_id: string; role: MemberRole }>(
+      'PATCH',
+      `/api/v1/conversations/${conversationId}/members/${userId}/role`,
+      { role },
+    );
   }
 
   async listMessages(
@@ -387,7 +491,11 @@ export class MessagingClient {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
         return await this.sendViaWS(payload.conversation_id, body);
-      } catch {
+      } catch (err) {
+        // Do not retry via REST if server explicitly rejected the message permanently.
+        if (err instanceof MessagingError && err.permanent) {
+          throw err;
+        }
         // Fallback to REST with identical client_message_id so server deduplicates safely.
       }
     }
@@ -459,36 +567,6 @@ export class MessagingClient {
     return this.request<Presence>('GET', `/api/v1/users/${userId}/presence`);
   }
 
-  async listMembers(conversationId: string): Promise<ConversationMember[]> {
-    const res = await this.request<{ items: ConversationMember[] }>(
-      'GET',
-      `/api/v1/conversations/${conversationId}/members`,
-    );
-    return res.items ?? [];
-  }
-
-  async addMembers(conversationId: string, userIds: string[]): Promise<void> {
-    await this.request<void>('POST', `/api/v1/conversations/${conversationId}/members`, {
-      user_ids: userIds,
-    });
-  }
-
-  async removeMember(conversationId: string, userId: string): Promise<void> {
-    await this.request<void>('DELETE', `/api/v1/conversations/${conversationId}/members/${userId}`);
-  }
-
-  async updateMemberRole(
-    conversationId: string,
-    userId: string,
-    role: MemberRole,
-  ): Promise<{ conversation_id: string; user_id: string; role: MemberRole }> {
-    return this.request<{ conversation_id: string; user_id: string; role: MemberRole }>(
-      'PATCH',
-      `/api/v1/conversations/${conversationId}/members/${userId}/role`,
-      { role },
-    );
-  }
-
   // ---------- Internal Helpers ----------
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -552,7 +630,6 @@ export class MessagingClient {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
       return crypto.randomUUID();
     }
-    // Fallback for non-secure contexts
     return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
       const r = (Math.random() * 16) | 0;
       const v = c === 'x' ? r : (r & 0x3) | 0x8;

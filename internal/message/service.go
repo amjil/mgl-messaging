@@ -116,7 +116,19 @@ func (s *Service) Send(ctx context.Context, p model.Principal, in SendInput) (*m
 		&existing.EditedAt, &existing.DeletedAt,
 	)
 	if err == nil {
+		if existing.ConversationID != in.ConversationID {
+			return nil, ErrInvalidInput
+		}
+		// Release the conversation row lock before loading attachments.
+		_ = tx.Rollback(ctx)
 		existing.Attachments = []model.Attachment{}
+		if existing.DeletedAt != nil {
+			existing.Content = json.RawMessage(`{}`)
+		} else if attMap, attErr := s.loadAttachments(ctx, []uuid.UUID{existing.MessageID}); attErr == nil {
+			if atts, ok := attMap[existing.MessageID]; ok {
+				existing.Attachments = atts
+			}
+		}
 		return &existing, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
@@ -387,6 +399,12 @@ func (s *Service) Edit(ctx context.Context, p model.Principal, msgID uuid.UUID, 
 		return nil, err
 	}
 
+	if attMap, err := s.loadAttachments(ctx, []uuid.UUID{m.MessageID}); err == nil {
+		if atts, ok := attMap[m.MessageID]; ok {
+			m.Attachments = atts
+		}
+	}
+
 	if s.dispatcher != nil {
 		if members, err := s.activeMemberIDs(ctx, m.ConversationID); err == nil {
 			s.dispatcher.DispatchToUsers(members, appScope, sharingPolicy, model.WSFrame{
@@ -524,31 +542,33 @@ func (s *Service) updateCursor(ctx context.Context, p model.Principal, convID uu
 	}
 
 	if isRead {
-		_, err = tx.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 			UPDATE conversation_members
 			SET last_read_sequence = GREATEST(last_read_sequence, $1),
 			    last_delivered_sequence = GREATEST(last_delivered_sequence, $1)
-			WHERE conversation_id = $2 AND user_id = $3
+			WHERE conversation_id = $2 AND user_id = $3 AND last_read_sequence < $1
 		`, seq, convID, p.UserID)
 		if err != nil {
 			return err
 		}
-		payload, _ := json.Marshal(map[string]any{
-			"conversation_id":    convID,
-			"user_id":            p.UserID,
-			"last_read_sequence": seq,
-		})
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO outbox_events (event_id, event_type, aggregate_type, aggregate_id, payload)
-			VALUES ($1, 'message.read', 'conversation', $2, $3)
-		`, uuid.New(), convID, payload); err != nil {
-			return err
+		if tag.RowsAffected() > 0 {
+			payload, _ := json.Marshal(map[string]any{
+				"conversation_id":    convID,
+				"user_id":            p.UserID,
+				"last_read_sequence": seq,
+			})
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO outbox_events (event_id, event_type, aggregate_type, aggregate_id, payload)
+				VALUES ($1, 'message.read', 'conversation', $2, $3)
+			`, uuid.New(), convID, payload); err != nil {
+				return err
+			}
 		}
 	} else {
 		_, err = tx.Exec(ctx, `
 			UPDATE conversation_members
 			SET last_delivered_sequence = GREATEST(last_delivered_sequence, $1)
-			WHERE conversation_id = $2 AND user_id = $3
+			WHERE conversation_id = $2 AND user_id = $3 AND last_delivered_sequence < $1
 		`, seq, convID, p.UserID)
 		if err != nil {
 			return err

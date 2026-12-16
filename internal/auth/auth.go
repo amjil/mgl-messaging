@@ -52,19 +52,19 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		appKey := strings.TrimSpace(r.Header.Get("X-App-Key"))
 		if appKey == "" {
-			http.Error(w, `{"error":"missing X-App-Key header"}`, http.StatusUnauthorized)
+			writeUnauthorizedJSON(w, "missing X-App-Key header")
 			return
 		}
 
 		appID, err := a.verifyApp(r.Context(), appKey)
 		if err != nil {
-			http.Error(w, `{"error":"invalid application"}`, http.StatusUnauthorized)
+			writeUnauthorizedJSON(w, "invalid application")
 			return
 		}
 
 		userID, err := a.verifyBearer(r.Header.Get("Authorization"))
 		if err != nil {
-			http.Error(w, `{"error":"invalid user token"}`, http.StatusUnauthorized)
+			writeUnauthorizedJSON(w, "invalid user token")
 			return
 		}
 
@@ -76,6 +76,12 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), ctxKey{}, principal)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func writeUnauthorizedJSON(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = w.Write([]byte(`{"error":"` + msg + `"}`))
 }
 
 func PrincipalFromContext(ctx context.Context) (model.Principal, bool) {

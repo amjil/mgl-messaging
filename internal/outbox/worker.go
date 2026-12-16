@@ -78,7 +78,11 @@ func (w *Worker) flushOnce(ctx context.Context) {
 	rows.Close()
 
 	for _, item := range batch {
-		if err := w.pub.Publish(ctx, item.evt); err != nil {
+		pubCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := w.pub.Publish(pubCtx, item.evt)
+		cancel()
+
+		if err != nil {
 			nextRetry := time.Now().UTC().Add(backoffDuration(item.retryCount + 1))
 			_, _ = tx.Exec(ctx, `
 				UPDATE outbox_events

@@ -135,8 +135,10 @@ export interface MessagingClientOptions {
   currentUserId?: string;
   /** Optional stable device ID; defaults to a persisted UUID in localStorage */
   deviceId?: string;
-  /** Heartbeat check interval in ms (default: 25000) */
+  /** Heartbeat ping interval in ms (default: 25000) */
   heartbeatIntervalMs?: number;
+  /** Max wait time for server pong before treating socket as zombie in ms (default: 10000) */
+  heartbeatTimeoutMs?: number;
   /** Max reconnect backoff delay in ms (default: 30000) */
   maxReconnectDelayMs?: number;
 }
