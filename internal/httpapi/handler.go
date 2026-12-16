@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -178,8 +179,14 @@ func (s *Server) handleIssueWSTicket(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleWebSocket upgrades using a one-time ticket issued by POST /ws/ticket.
+// Identity comes solely from the ticket-bound Principal (no ?user_id=).
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	ticket := r.URL.Query().Get("ticket")
+	ticket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+	if ticket == "" {
+		writeErr(w, http.StatusUnauthorized, "missing ticket")
+		return
+	}
 	p, err := s.auth.ConsumeWSTicket(ticket)
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, "invalid or expired ticket")

@@ -3,14 +3,17 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -23,15 +26,32 @@ var (
 	ErrUnauthorized  = errors.New("unauthorized")
 	ErrInvalidApp    = errors.New("invalid or inactive application")
 	ErrInvalidTicket = errors.New("invalid or expired websocket ticket")
+	ErrAuthService   = errors.New("identity service unavailable")
 )
 
+type AuthenticatorConfig struct {
+	BaseURL      string
+	ClientID     string
+	ClientSecret string
+	ClientAppMap map[string]string
+	CacheTTL     time.Duration
+	Timeout      time.Duration
+	DevMode      bool
+}
+
 type Authenticator struct {
-	db        *pgxpool.Pool
-	jwtSecret []byte
-	devMode   bool
+	db           *pgxpool.Pool
+	httpClient   *http.Client
+	baseURL      string
+	clientID     string
+	clientSecret string
+	clientAppMap map[string]string
+	cacheTTL     time.Duration
+	devMode      bool
 
 	mu      sync.Mutex
 	tickets map[string]wsTicket
+	cache   map[string]cachedPrincipal
 }
 
 type wsTicket struct {
@@ -39,32 +59,83 @@ type wsTicket struct {
 	ExpiresAt time.Time
 }
 
-func NewAuthenticator(db *pgxpool.Pool, jwtSecret string, devMode bool) *Authenticator {
+type cachedPrincipal struct {
+	UserID      uuid.UUID
+	AllowedApps []string
+	ExpiresAt   time.Time
+}
+
+type introspectPayload struct {
+	Active   bool     `json:"active"`
+	Sub      string   `json:"sub"`
+	ClientID string   `json:"client_id"`
+	Scope    string   `json:"scope"`
+	Exp      int64    `json:"exp"`
+	Apps     []string `json:"apps"`
+	App      string   `json:"app"`
+}
+
+func NewAuthenticator(db *pgxpool.Pool, cfg AuthenticatorConfig) *Authenticator {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	cacheTTL := cfg.CacheTTL
+	if cacheTTL <= 0 {
+		cacheTTL = 30 * time.Second
+	}
+	appMap := make(map[string]string, len(cfg.ClientAppMap))
+	for k, v := range cfg.ClientAppMap {
+		k = strings.TrimSpace(k)
+		v = strings.ToLower(strings.TrimSpace(v))
+		if k != "" && v != "" {
+			appMap[k] = v
+		}
+	}
 	return &Authenticator{
-		db:        db,
-		jwtSecret: []byte(jwtSecret),
-		devMode:   devMode,
-		tickets:   make(map[string]wsTicket),
+		db: db,
+		httpClient: &http.Client{
+			Timeout: timeout,
+		},
+		baseURL:      strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
+		clientID:     cfg.ClientID,
+		clientSecret: cfg.ClientSecret,
+		clientAppMap: appMap,
+		cacheTTL:     cacheTTL,
+		devMode:      cfg.DevMode,
+		tickets:      make(map[string]wsTicket),
+		cache:        make(map[string]cachedPrincipal),
 	}
 }
 
 func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		appKey := strings.TrimSpace(r.Header.Get("X-App-Key"))
-		if appKey == "" {
-			writeUnauthorizedJSON(w, "missing X-App-Key header")
+		rawToken, err := extractBearerToken(r.Header.Get("Authorization"))
+		if err != nil {
+			http.Error(w, `{"error":"invalid user token"}`, http.StatusUnauthorized)
+			return
+		}
+
+		userID, allowedApps, err := a.introspectToken(r.Context(), rawToken)
+		if err != nil {
+			if errors.Is(err, ErrAuthService) {
+				http.Error(w, `{"error":"identity service unavailable"}`, http.StatusServiceUnavailable)
+				return
+			}
+			http.Error(w, `{"error":"invalid user token"}`, http.StatusUnauthorized)
+			return
+		}
+
+		requestedApp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-App-Key")))
+		appKey, err := a.resolveAppKey(requestedApp, allowedApps)
+		if err != nil {
+			http.Error(w, `{"error":"invalid application"}`, http.StatusUnauthorized)
 			return
 		}
 
 		appID, err := a.verifyApp(r.Context(), appKey)
 		if err != nil {
-			writeUnauthorizedJSON(w, "invalid application")
-			return
-		}
-
-		userID, err := a.verifyBearer(r.Header.Get("Authorization"))
-		if err != nil {
-			writeUnauthorizedJSON(w, "invalid user token")
+			http.Error(w, `{"error":"invalid application"}`, http.StatusUnauthorized)
 			return
 		}
 
@@ -78,15 +149,39 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-func writeUnauthorizedJSON(w http.ResponseWriter, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusUnauthorized)
-	_, _ = w.Write([]byte(`{"error":"` + msg + `"}`))
-}
-
 func PrincipalFromContext(ctx context.Context) (model.Principal, bool) {
 	p, ok := ctx.Value(ctxKey{}).(model.Principal)
 	return p, ok
+}
+
+func extractBearerToken(header string) (string, error) {
+	parts := strings.SplitN(strings.TrimSpace(header), " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return "", ErrUnauthorized
+	}
+	tok := strings.TrimSpace(parts[1])
+	if tok == "" {
+		return "", ErrUnauthorized
+	}
+	return tok, nil
+}
+
+func (a *Authenticator) resolveAppKey(requestedApp string, allowedApps []string) (string, error) {
+	if requestedApp != "" {
+		if len(allowedApps) == 0 {
+			return requestedApp, nil
+		}
+		for _, allowed := range allowedApps {
+			if strings.EqualFold(allowed, requestedApp) {
+				return requestedApp, nil
+			}
+		}
+		return "", ErrInvalidApp
+	}
+	if len(allowedApps) == 1 {
+		return strings.ToLower(strings.TrimSpace(allowedApps[0])), nil
+	}
+	return "", ErrInvalidApp
 }
 
 func (a *Authenticator) verifyApp(ctx context.Context, appKey string) (uuid.UUID, error) {
@@ -101,57 +196,137 @@ func (a *Authenticator) verifyApp(ctx context.Context, appKey string) (uuid.UUID
 	return appID, nil
 }
 
-func (a *Authenticator) verifyBearer(header string) (uuid.UUID, error) {
-	parts := strings.SplitN(header, " ", 2)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return uuid.Nil, ErrUnauthorized
-	}
-	rawToken := strings.TrimSpace(parts[1])
-
-	// Allow simple dev token format: "Bearer dev:<user_uuid>" when devMode is enabled.
+func (a *Authenticator) introspectToken(ctx context.Context, rawToken string) (uuid.UUID, []string, error) {
 	if a.devMode && strings.HasPrefix(rawToken, "dev:") {
 		uid, err := uuid.Parse(strings.TrimPrefix(rawToken, "dev:"))
 		if err != nil {
-			return uuid.Nil, ErrUnauthorized
+			return uuid.Nil, nil, ErrUnauthorized
 		}
-		return uid, nil
+		return uid, nil, nil
 	}
 
-	token, err := jwt.Parse(rawToken, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, ErrUnauthorized
+	tokenKey := hashToken(rawToken)
+	now := time.Now().UTC()
+
+	a.mu.Lock()
+	if entry, ok := a.cache[tokenKey]; ok {
+		if now.Before(entry.ExpiresAt) {
+			apps := append([]string(nil), entry.AllowedApps...)
+			a.mu.Unlock()
+			return entry.UserID, apps, nil
 		}
-		return a.jwtSecret, nil
-	})
-	if err != nil || !token.Valid {
-		return uuid.Nil, ErrUnauthorized
+		delete(a.cache, tokenKey)
+	}
+	a.mu.Unlock()
+
+	if a.baseURL == "" {
+		return uuid.Nil, nil, fmt.Errorf("%w: missing AmjilIDBaseURL", ErrAuthService)
 	}
 
-	claims, ok := token.Claims.(jwt.MapClaims)
-	if !ok {
-		return uuid.Nil, ErrUnauthorized
-	}
-	sub, _ := claims["sub"].(string)
-	uid, err := uuid.Parse(sub)
+	form := url.Values{}
+	form.Set("token", rawToken)
+
+	endpoint := a.baseURL + "/oauth/introspect"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return uuid.Nil, ErrUnauthorized
+		return uuid.Nil, nil, fmt.Errorf("%w: build request: %w", ErrAuthService, err)
 	}
-	return uid, nil
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if a.clientID != "" {
+		req.SetBasicAuth(a.clientID, a.clientSecret)
+	}
+
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return uuid.Nil, nil, fmt.Errorf("%w: %w", ErrAuthService, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return uuid.Nil, nil, ErrUnauthorized
+	}
+	if resp.StatusCode != http.StatusOK {
+		return uuid.Nil, nil, fmt.Errorf("%w: status %d", ErrAuthService, resp.StatusCode)
+	}
+
+	var payload introspectPayload
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return uuid.Nil, nil, fmt.Errorf("%w: decode response: %w", ErrAuthService, err)
+	}
+	if !payload.Active || strings.TrimSpace(payload.Sub) == "" {
+		return uuid.Nil, nil, ErrUnauthorized
+	}
+	if payload.Exp > 0 && now.Unix() >= payload.Exp {
+		return uuid.Nil, nil, ErrUnauthorized
+	}
+
+	userID, err := uuid.Parse(strings.TrimSpace(payload.Sub))
+	if err != nil {
+		return uuid.Nil, nil, ErrUnauthorized
+	}
+
+	allowedApps := a.extractAllowedApps(payload)
+
+	exp := now.Add(a.cacheTTL)
+	if payload.Exp > 0 {
+		tokenExp := time.Unix(payload.Exp, 0).UTC()
+		if tokenExp.Before(exp) {
+			exp = tokenExp
+		}
+	}
+	if exp.After(now) {
+		a.mu.Lock()
+		a.cache[tokenKey] = cachedPrincipal{
+			UserID:      userID,
+			AllowedApps: append([]string(nil), allowedApps...),
+			ExpiresAt:   exp,
+		}
+		a.mu.Unlock()
+	}
+
+	return userID, allowedApps, nil
 }
 
-// IssueWSTicket creates a short-lived, single-use ticket for WebSocket upgrade.
+func (a *Authenticator) extractAllowedApps(payload introspectPayload) []string {
+	seen := make(map[string]struct{}, len(payload.Apps)+2)
+	out := make([]string, 0, len(payload.Apps)+2)
+	add := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" {
+			return
+		}
+		if _, exists := seen[s]; !exists {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, app := range payload.Apps {
+		add(app)
+	}
+	add(payload.App)
+	if mapped, ok := a.clientAppMap[strings.TrimSpace(payload.ClientID)]; ok {
+		add(mapped)
+	}
+	return out
+}
+
+func hashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// IssueWSTicket creates a short-lived, single-use ticket bound to an authenticated Principal.
 func (a *Authenticator) IssueWSTicket(p model.Principal) (string, time.Time, error) {
 	buf := make([]byte, 24)
 	if _, err := rand.Read(buf); err != nil {
 		return "", time.Time{}, err
 	}
 	code := hex.EncodeToString(buf)
-	exp := time.Now().UTC().Add(30 * time.Second)
+	now := time.Now().UTC()
+	exp := now.Add(30 * time.Second)
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	// Lazy cleanup of expired tickets.
-	now := time.Now().UTC()
 	for k, v := range a.tickets {
 		if now.After(v.ExpiresAt) {
 			delete(a.tickets, k)

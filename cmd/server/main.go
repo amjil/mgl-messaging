@@ -45,7 +45,14 @@ func main() {
 	}
 	defer pub.Close()
 
-	authenticator := auth.NewAuthenticator(pool, cfg.JWTSecret, cfg.DevAuthEnabled)
+	authenticator := auth.NewAuthenticator(pool, auth.AuthenticatorConfig{
+		BaseURL:      cfg.AmjilIDBaseURL,
+		ClientID:     cfg.AmjilIDClientID,
+		ClientSecret: cfg.AmjilIDClientSecret,
+		ClientAppMap: cfg.AmjilIDClientAppMap,
+		CacheTTL:     cfg.AuthCacheTTL,
+		DevMode:      cfg.DevAuthEnabled,
+	})
 	hub := realtime.NewHub(
 		pool,
 		cfg.WSHeartbeat,

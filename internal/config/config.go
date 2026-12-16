@@ -8,49 +8,80 @@ import (
 )
 
 type Config struct {
-	Addr             string
-	DatabaseURL      string
-	JWTSecret        string
-	DevAuthEnabled   bool
-	AllowedOrigins   []string
-	EventBusEnabled  bool
-	EventBusEndpoint string
-	EventBusSubject  string
-	WSHeartbeat      time.Duration
-	WSTimeout        time.Duration
-	WSMaxMsgSize     int64
-	MaxSendQueue     int
-	MaxConnsPerUser  int
-	HTTPMaxBodyBytes int64
-	MaxGroupMembers  int
-	RecallWindow     time.Duration
-	AuthzSecrets     map[string]string
-	AuthzRequired    bool
-	AuthzMaxTTL      time.Duration
+	Addr                string
+	DatabaseURL         string
+	JWTSecret           string // retained for env compatibility; auth uses introspection
+	DevAuthEnabled      bool
+	AmjilIDBaseURL      string
+	AmjilIDClientID     string
+	AmjilIDClientSecret string
+	AmjilIDClientAppMap map[string]string
+	AuthCacheTTL        time.Duration
+	AllowedOrigins      []string
+	EventBusEnabled     bool
+	EventBusEndpoint    string
+	EventBusSubject     string
+	WSHeartbeat         time.Duration
+	WSTimeout           time.Duration
+	WSMaxMsgSize        int64
+	MaxSendQueue        int
+	MaxConnsPerUser     int
+	HTTPMaxBodyBytes    int64
+	MaxGroupMembers     int
+	RecallWindow        time.Duration
+	AuthzSecrets        map[string]string
+	AuthzRequired       bool
+	AuthzMaxTTL         time.Duration
 }
 
 func Load() Config {
 	return Config{
-		Addr:             getEnv("SERVER_ADDR", ":8080"),
-		DatabaseURL:      getEnv("DATABASE_URL", "postgres://mgl_messaging:postgres@127.0.0.1:5432/mgl_messaging?sslmode=disable"),
-		JWTSecret:        getEnv("AMJIL_ID_JWT_SECRET", "change-me-in-production"),
-		DevAuthEnabled:   getEnvBool("DEV_AUTH_ENABLED", false),
-		AllowedOrigins:   getEnvList("CORS_ALLOWED_ORIGINS", []string{"*"}),
-		EventBusEnabled:  getEnvBool("EVENT_BUS_ENABLED", false),
-		EventBusEndpoint: getEnv("MGL_EVENT_BUS_ENDPOINT", "nats://127.0.0.1:4222"),
-		EventBusSubject:  getEnv("MGL_EVENT_BUS_PREFIX", "mgl.messaging"),
-		WSHeartbeat:      30 * time.Second,
-		WSTimeout:        60 * time.Second,
-		WSMaxMsgSize:     getEnvInt64("WS_MAX_MESSAGE_SIZE", 65536),
-		MaxSendQueue:     getEnvInt("WS_MAX_SEND_QUEUE", 128),
-		MaxConnsPerUser:  getEnvInt("WS_MAX_CONNS_PER_USER", 10),
-		HTTPMaxBodyBytes: getEnvInt64("HTTP_MAX_BODY_BYTES", 1<<20), // 1 MiB
-		MaxGroupMembers:  getEnvInt("MAX_GROUP_MEMBERS", 500),
-		RecallWindow:     getEnvDuration("MESSAGE_RECALL_WINDOW", 2*time.Minute), // 0 disables time limit
-		AuthzSecrets:     getEnvMap("APP_AUTHZ_SECRETS"),
-		AuthzRequired:    getEnvBool("AUTHZ_REQUIRED", false),
-		AuthzMaxTTL:      getEnvDuration("AUTHZ_MAX_TTL", 15*time.Minute),
+		Addr:                getEnv("SERVER_ADDR", ":8080"),
+		DatabaseURL:         getEnv("DATABASE_URL", "postgres://mgl_messaging:postgres@127.0.0.1:5432/mgl_messaging?sslmode=disable"),
+		JWTSecret:           getEnv("AMJIL_ID_JWT_SECRET", "change-me-in-production"),
+		DevAuthEnabled:      getEnvBool("DEV_AUTH_ENABLED", false),
+		AmjilIDBaseURL:      strings.TrimRight(getEnv("AMJIL_ID_BASE_URL", "http://127.0.0.1:4004"), "/"),
+		AmjilIDClientID:     strings.TrimSpace(os.Getenv("AMJIL_ID_CLIENT_ID")),
+		AmjilIDClientSecret: strings.TrimSpace(os.Getenv("AMJIL_ID_CLIENT_SECRET")),
+		AmjilIDClientAppMap: parseClientAppMap(os.Getenv("AMJIL_ID_CLIENT_APP_MAP")),
+		AuthCacheTTL:        getEnvDuration("AUTH_INTROSPECT_CACHE_TTL", 30*time.Second),
+		AllowedOrigins:      getEnvList("CORS_ALLOWED_ORIGINS", []string{"*"}),
+		EventBusEnabled:     getEnvBool("EVENT_BUS_ENABLED", false),
+		EventBusEndpoint:    getEnv("MGL_EVENT_BUS_ENDPOINT", "nats://127.0.0.1:4222"),
+		EventBusSubject:     getEnv("MGL_EVENT_BUS_PREFIX", "mgl.messaging"),
+		WSHeartbeat:         30 * time.Second,
+		WSTimeout:           60 * time.Second,
+		WSMaxMsgSize:        getEnvInt64("WS_MAX_MESSAGE_SIZE", 65536),
+		MaxSendQueue:        getEnvInt("WS_MAX_SEND_QUEUE", 128),
+		MaxConnsPerUser:     getEnvInt("WS_MAX_CONNS_PER_USER", 10),
+		HTTPMaxBodyBytes:    getEnvInt64("HTTP_MAX_BODY_BYTES", 1<<20), // 1 MiB
+		MaxGroupMembers:     getEnvInt("MAX_GROUP_MEMBERS", 500),
+		RecallWindow:        getEnvDuration("MESSAGE_RECALL_WINDOW", 2*time.Minute), // 0 disables time limit
+		AuthzSecrets:        getEnvMap("APP_AUTHZ_SECRETS"),
+		AuthzRequired:       getEnvBool("AUTHZ_REQUIRED", false),
+		AuthzMaxTTL:         getEnvDuration("AUTHZ_MAX_TTL", 15*time.Minute),
 	}
+}
+
+// parseClientAppMap parses "clientID:app,clientID:app" (aligned with mgl-storage).
+func parseClientAppMap(raw string) map[string]string {
+	out := make(map[string]string)
+	for _, part := range strings.Split(strings.TrimSpace(raw), ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		clientID, app, ok := strings.Cut(part, ":")
+		if !ok {
+			continue
+		}
+		clientID = strings.TrimSpace(clientID)
+		app = strings.ToLower(strings.TrimSpace(app))
+		if clientID != "" && app != "" {
+			out[clientID] = app
+		}
+	}
+	return out
 }
 
 func getEnv(key, fallback string) string {
