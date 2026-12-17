@@ -171,6 +171,212 @@ func (s *Service) CreateChannel(ctx context.Context, p model.Principal, title st
 	return s.createMultiUserConversation(ctx, p, "channel", title, memberIDs)
 }
 
+// CreateChannelInternal provisions a channel conversation on behalf of a trusted ecosystem app.
+func (s *Service) CreateChannelInternal(
+	ctx context.Context,
+	appKey string,
+	createdBy uuid.UUID,
+	title string,
+	memberIDs []uuid.UUID,
+) (uuid.UUID, error) {
+	if appKey == "" || createdBy == uuid.Nil {
+		return uuid.Nil, ErrInvalidInput
+	}
+	p := model.Principal{
+		UserID: createdBy,
+		AppKey: appKey,
+	}
+	return s.createMultiUserConversation(ctx, p, "channel", title, memberIDs)
+}
+
+// AddMembersInternal idempotently syncs members into a non-direct conversation owned by appKey.
+func (s *Service) AddMembersInternal(
+	ctx context.Context,
+	appKey string,
+	convID uuid.UUID,
+	actorID uuid.UUID,
+	userIDs []uuid.UUID,
+) error {
+	if appKey == "" || convID == uuid.Nil || len(userIDs) == 0 {
+		return ErrInvalidInput
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var convType, appScope, sharingPolicy string
+	err = tx.QueryRow(ctx, `
+		SELECT conversation_type, app_scope, sharing_policy
+		FROM conversations
+		WHERE conversation_id = $1 AND archived_at IS NULL
+		FOR UPDATE
+	`, convID).Scan(&convType, &appScope, &sharingPolicy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if convType == "direct" || appScope != appKey {
+		return ErrForbidden
+	}
+
+	var activeCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM conversation_members
+		WHERE conversation_id = $1 AND left_at IS NULL
+	`, convID).Scan(&activeCount); err != nil {
+		return err
+	}
+
+	seen := make(map[uuid.UUID]bool, len(userIDs))
+	addedIDs := make([]uuid.UUID, 0, len(userIDs))
+	for _, uid := range userIDs {
+		if uid == uuid.Nil || seen[uid] {
+			continue
+		}
+		seen[uid] = true
+
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO conversation_members (conversation_id, user_id, member_role, joined_at, left_at)
+			VALUES ($1, $2, 'member', NOW(), NULL)
+			ON CONFLICT (conversation_id, user_id)
+			DO UPDATE SET left_at = NULL, joined_at = NOW(), member_role = 'member'
+			WHERE conversation_members.left_at IS NOT NULL
+		`, convID, uid)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			continue
+		}
+
+		activeCount++
+		if s.maxGroupMembers > 0 && activeCount > s.maxGroupMembers {
+			return ErrLimitExceeded
+		}
+		addedIDs = append(addedIDs, uid)
+
+		if err := s.events.Enqueue(ctx, tx, events.SubjectMemberAdded, map[string]any{
+			"conversation_id": convID,
+			"user_id":         uid,
+			"added_by":        actorID,
+		}); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if len(addedIDs) > 0 {
+		s.events.Notify()
+	}
+
+	if s.dispatcher != nil && len(addedIDs) > 0 {
+		if recipients, err := s.activeMemberIDs(ctx, convID); err == nil {
+			s.dispatcher.DispatchToUsers(recipients, appScope, sharingPolicy, model.WSFrame{
+				Type: "conversation.member_added",
+				Data: map[string]any{
+					"conversation_id": convID,
+					"user_ids":        addedIDs,
+					"added_by":        actorID,
+					"occurred_at":     time.Now().UTC().Format(time.RFC3339),
+				},
+			})
+		}
+	}
+	return nil
+}
+
+// RemoveMemberInternal idempotently removes a user from a non-direct conversation owned by appKey.
+func (s *Service) RemoveMemberInternal(
+	ctx context.Context,
+	appKey string,
+	convID uuid.UUID,
+	targetUserID uuid.UUID,
+	actorID uuid.UUID,
+	reason string,
+) error {
+	if appKey == "" || convID == uuid.Nil || targetUserID == uuid.Nil {
+		return ErrInvalidInput
+	}
+	if reason != "left" && reason != "removed" {
+		reason = "removed"
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var convType, appScope, sharingPolicy string
+	err = tx.QueryRow(ctx, `
+		SELECT conversation_type, app_scope, sharing_policy
+		FROM conversations
+		WHERE conversation_id = $1 AND archived_at IS NULL
+		FOR UPDATE
+	`, convID).Scan(&convType, &appScope, &sharingPolicy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if convType == "direct" || appScope != appKey {
+		return ErrForbidden
+	}
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE conversation_members
+		SET left_at = NOW()
+		WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL
+	`, convID, targetUserID)
+	if err != nil {
+		return err
+	}
+
+	removed := tag.RowsAffected() > 0
+	if removed {
+		if err := s.events.Enqueue(ctx, tx, events.SubjectMemberRemoved, map[string]any{
+			"conversation_id": convID,
+			"user_id":         targetUserID,
+			"removed_by":      actorID,
+			"reason":          reason,
+		}); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if removed {
+		s.events.Notify()
+	}
+
+	if s.dispatcher != nil && removed {
+		if recipients, err := s.activeMemberIDs(ctx, convID); err == nil {
+			recipients = append(recipients, targetUserID)
+			s.dispatcher.DispatchToUsers(recipients, appScope, sharingPolicy, model.WSFrame{
+				Type: "conversation.member_removed",
+				Data: map[string]any{
+					"conversation_id": convID,
+					"user_id":         targetUserID,
+					"removed_by":      actorID,
+					"reason":          reason,
+					"occurred_at":     time.Now().UTC().Format(time.RFC3339),
+				},
+			})
+		}
+	}
+	return nil
+}
+
 func (s *Service) createMultiUserConversation(ctx context.Context, p model.Principal, convType, title string, memberIDs []uuid.UUID) (uuid.UUID, error) {
 	// Deduplicate initial members and enforce configured group size limit.
 	uniqueMembers := make([]uuid.UUID, 0, len(memberIDs))

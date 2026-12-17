@@ -22,17 +22,18 @@ import (
 )
 
 type Server struct {
-	db      *pgxpool.Pool
-	auth    *auth.Authenticator
-	convSvc *conversation.Service
-	msgSvc  *message.Service
-	hub     *realtime.Hub
+	db       *pgxpool.Pool
+	auth     *auth.Authenticator
+	convSvc  *conversation.Service
+	msgSvc   *message.Service
+	hub      *realtime.Hub
 	upgrader websocket.Upgrader
 }
 
 func NewRouter(
 	db *pgxpool.Pool,
 	a *auth.Authenticator,
+	internalAuth *auth.InternalAuthenticator,
 	convSvc *conversation.Service,
 	msgSvc *message.Service,
 	hub *realtime.Hub,
@@ -105,6 +106,17 @@ func NewRouter(
 		r.Post("/messages/{message_id}/attachments/{attachment_id}/grant", s.handleIssueAttachmentGrant)
 
 		r.Get("/users/{user_id}/presence", s.handleGetPresence)
+	})
+
+	r.Route("/internal/v1", func(r chi.Router) {
+		r.Use(middleware.Timeout(15 * time.Second))
+		r.Use(maxBodyMiddleware(maxBodyBytes))
+		r.Use(internalAuth.Middleware)
+
+		r.Post("/conversations/channels", s.handleInternalCreateChannel)
+		r.Post("/conversations/{conversation_id}/members", s.handleInternalAddMembers)
+		r.Delete("/conversations/{conversation_id}/members/{user_id}", s.handleInternalRemoveMember)
+		r.Post("/conversations/{conversation_id}/messages", s.handleInternalSendMessage)
 	})
 
 	return r

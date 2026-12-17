@@ -54,6 +54,7 @@ func main() {
 		CacheTTL:     cfg.AuthCacheTTL,
 		DevMode:      cfg.DevAuthEnabled,
 	})
+	internalAuth := auth.NewInternalAuthenticator(pool, cfg.InternalServiceTokens)
 	hub := realtime.NewHub(
 		pool,
 		cfg.WSHeartbeat,
@@ -121,6 +122,7 @@ func main() {
 	router := httpapi.NewRouter(
 		pool,
 		authenticator,
+		internalAuth,
 		convSvc,
 		msgSvc,
 		hub,

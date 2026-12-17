@@ -351,6 +351,131 @@ func (s *Service) Send(ctx context.Context, p model.Principal, in SendInput) (*m
 	return msg, nil
 }
 
+type SendSystemInput struct {
+	ConversationID  uuid.UUID
+	SenderID        uuid.UUID
+	ClientMessageID string
+	MessageType     string
+	Content         json.RawMessage
+}
+
+// SendSystem posts a system/notice message into a conversation owned by appKey
+// without requiring SenderID to be listed in conversation_members.
+func (s *Service) SendSystem(ctx context.Context, appKey string, in SendSystemInput) (*model.Message, error) {
+	if appKey == "" || in.ConversationID == uuid.Nil || in.SenderID == uuid.Nil ||
+		in.ClientMessageID == "" || in.MessageType == "" {
+		return nil, ErrInvalidInput
+	}
+	if len(in.Content) == 0 {
+		in.Content = json.RawMessage(`{}`)
+	}
+	if !json.Valid(in.Content) {
+		return nil, ErrInvalidInput
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var appScope, sharingPolicy string
+	var lastSeq int64
+	err = tx.QueryRow(ctx, `
+		SELECT app_scope, sharing_policy, last_sequence
+		FROM conversations
+		WHERE conversation_id = $1 AND archived_at IS NULL
+		FOR UPDATE
+	`, in.ConversationID).Scan(&appScope, &sharingPolicy, &lastSeq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if appScope != appKey {
+		return nil, ErrForbidden
+	}
+
+	// Idempotency check on (sender_id, client_message_id) prevents duplicates on event retries.
+	var existing model.Message
+	err = tx.QueryRow(ctx, `
+		SELECT message_id, conversation_id, sequence, sender_id, client_message_id,
+		       message_type, content, reply_to, created_at, edited_at, deleted_at
+		FROM messages
+		WHERE sender_id = $1 AND client_message_id = $2
+	`, in.SenderID, in.ClientMessageID).Scan(
+		&existing.MessageID, &existing.ConversationID, &existing.Sequence,
+		&existing.SenderID, &existing.ClientMessageID, &existing.MessageType,
+		&existing.Content, &existing.ReplyTo, &existing.CreatedAt,
+		&existing.EditedAt, &existing.DeletedAt,
+	)
+	if err == nil {
+		existing.Attachments = []model.Attachment{}
+		return &existing, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+
+	nextSeq := lastSeq + 1
+	if _, err := tx.Exec(ctx, `
+		UPDATE conversations SET last_sequence = $1, updated_at = NOW()
+		WHERE conversation_id = $2
+	`, nextSeq, in.ConversationID); err != nil {
+		return nil, err
+	}
+
+	msg := &model.Message{
+		MessageID:       uuid.New(),
+		ConversationID:  in.ConversationID,
+		Sequence:        nextSeq,
+		SenderID:        in.SenderID,
+		ClientMessageID: in.ClientMessageID,
+		MessageType:     in.MessageType,
+		Content:         in.Content,
+		Attachments:     []model.Attachment{},
+	}
+
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO messages (message_id, conversation_id, sequence, sender_id, client_message_id, message_type, content)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING created_at
+	`, msg.MessageID, msg.ConversationID, msg.Sequence, msg.SenderID,
+		msg.ClientMessageID, msg.MessageType, msg.Content,
+	).Scan(&msg.CreatedAt); err != nil {
+		return nil, err
+	}
+
+	if err := s.events.Enqueue(ctx, tx, events.SubjectMessageCreated, map[string]any{
+		"message_id":      msg.MessageID,
+		"conversation_id": msg.ConversationID,
+		"sequence":        msg.Sequence,
+		"sender_id":       msg.SenderID,
+		"app_scope":       appScope,
+		"message_type":    msg.MessageType,
+		"attachments":     []events.AttachmentRef{},
+		"created_at":      msg.CreatedAt.UTC().Format(time.RFC3339),
+	}); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	s.events.Notify()
+
+	if s.dispatcher != nil {
+		if memberIDs, err := s.activeMemberIDs(ctx, in.ConversationID); err == nil {
+			s.dispatcher.DispatchToUsers(memberIDs, appScope, sharingPolicy, model.WSFrame{
+				Type: "message.new",
+				Data: msg,
+			})
+		}
+	}
+	return msg, nil
+}
+
 func (s *Service) List(ctx context.Context, p model.Principal, convID uuid.UUID, beforeSeq, afterSeq int64, limit int) ([]model.Message, error) {
 	convType, err := s.ensureAccess(ctx, p, convID)
 	if err != nil {
