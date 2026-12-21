@@ -42,6 +42,16 @@ export function useMessaging(options: MessagingClientOptions) {
   const messagesByConv = reactive<Record<string, UIMessage[]>>({});
   const membersByConv = reactive<Record<string, ConversationMember[]>>({});
 
+  interface JumpViewState {
+    anchorMessageId: string;
+    anchorSeq: number;
+    items: UIMessage[];
+    hasOlder: boolean;
+    hasNewer: boolean;
+  }
+
+  const jumpViewByConv = reactive<Record<string, JumpViewState | undefined>>({});
+
   // Confirmed server messages: convId -> Map<message_id, Message>
   const confirmedIndex = new Map<string, Map<string, Message>>();
   // Pending/failed local messages: client_message_id -> PendingMessage
@@ -411,6 +421,48 @@ export function useMessaging(options: MessagingClientOptions) {
     return older.length >= limit;
   }
 
+  async function jumpToMessage(convId: string, messageId: string, limit = 40): Promise<JumpViewState> {
+    const res = await client.listMessagesAround(convId, messageId, limit);
+    const state: JumpViewState = {
+      anchorMessageId: res.anchor_message_id,
+      anchorSeq: res.anchor_seq,
+      items: res.items.map((m) => ({ ...m, delivery_status: 'sent' })),
+      hasOlder: res.has_older,
+      hasNewer: res.has_newer,
+    };
+    jumpViewByConv[convId] = state;
+    return state;
+  }
+
+  async function loadJumpOlder(convId: string, limit = 40): Promise<boolean> {
+    const view = jumpViewByConv[convId];
+    if (!view || !view.hasOlder || view.items.length === 0) return false;
+    const oldestSeq = view.items[0].sequence;
+    const older = await client.listMessages(convId, { before_sequence: oldestSeq, limit });
+    const ordered = [...older].sort((a, b) => a.sequence - b.sequence).map((m) => ({ ...m, delivery_status: 'sent' as const }));
+    const seen = new Set(view.items.map((m) => m.message_id));
+    const merged = [...ordered.filter((m) => !seen.has(m.message_id)), ...view.items];
+    view.items = merged;
+    view.hasOlder = older.length >= limit;
+    return view.hasOlder;
+  }
+
+  async function loadJumpNewer(convId: string, limit = 40): Promise<boolean> {
+    const view = jumpViewByConv[convId];
+    if (!view || !view.hasNewer || view.items.length === 0) return false;
+    const newestSeq = view.items[view.items.length - 1].sequence;
+    const newer = await client.listMessages(convId, { after_sequence: newestSeq, limit });
+    const ordered = [...newer].sort((a, b) => a.sequence - b.sequence).map((m) => ({ ...m, delivery_status: 'sent' as const }));
+    const seen = new Set(view.items.map((m) => m.message_id));
+    view.items = [...view.items, ...ordered.filter((m) => !seen.has(m.message_id))];
+    view.hasNewer = newer.length >= limit;
+    return view.hasNewer;
+  }
+
+  function exitJumpMode(convId: string): void {
+    delete jumpViewByConv[convId];
+  }
+
   // ---------- Member Management Actions ----------
 
   async function loadMembers(convId: string): Promise<ConversationMember[]> {
@@ -578,6 +630,11 @@ export function useMessaging(options: MessagingClientOptions) {
     refreshConversations,
     openConversation,
     loadOlderMessages,
+    jumpViewByConv,
+    jumpToMessage,
+    loadJumpOlder,
+    loadJumpNewer,
+    exitJumpMode,
     loadMembers,
     addMembers,
     removeMember,

@@ -108,3 +108,43 @@ func TestAuthenticator_IntrospectCacheAndInvalidate(t *testing.T) {
 		t.Fatalf("want ErrUnauthorized for inactive token, got %v", err)
 	}
 }
+
+func TestAuthenticator_InFlightRevokeNotCached(t *testing.T) {
+	t.Parallel()
+
+	userID := uuid.New()
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+
+	idServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(inFlight)
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"active": true,
+			"sub":    userID.String(),
+			"exp":    time.Now().Add(5 * time.Minute).Unix(),
+		})
+	}))
+	defer idServer.Close()
+
+	a := NewAuthenticator(nil, AuthenticatorConfig{
+		BaseURL:      idServer.URL,
+		ClientID:     "messaging-svc",
+		ClientSecret: "svc-secret",
+		CacheTTL:     time.Minute,
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := a.introspectToken(context.Background(), "race-token")
+		errCh <- err
+	}()
+
+	<-inFlight
+	a.InvalidateUser(userID)
+	close(release)
+
+	if err := <-errCh; !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on in-flight revoke, got %v", err)
+	}
+}

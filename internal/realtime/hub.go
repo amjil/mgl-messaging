@@ -28,8 +28,10 @@ type Hub struct {
 	maxSendQueue    int
 	maxConnsPerUser int
 
-	mu    sync.RWMutex
-	conns map[uuid.UUID]map[uuid.UUID]*Client // user_id -> connection_id -> Client
+	mu       sync.RWMutex
+	conns    map[uuid.UUID]map[uuid.UUID]*Client // user_id -> connection_id -> Client
+	closed   bool
+	activeWG sync.WaitGroup
 }
 
 type Client struct {
@@ -64,11 +66,14 @@ func (h *Hub) BindMessageService(svc *message.Service) {
 
 // CanAccept performs a fast pre-upgrade check before consuming WS upgrade resources.
 func (h *Hub) CanAccept(userID uuid.UUID) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.closed {
+		return false
+	}
 	if h.maxConnsPerUser <= 0 {
 		return true
 	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
 	return len(h.conns[userID]) < h.maxConnsPerUser
 }
 
@@ -110,6 +115,10 @@ func (h *Hub) ServeClient(ws *websocket.Conn, p model.Principal, deviceID string
 
 func (h *Hub) register(c *Client) error {
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return errors.New("server shutting down")
+	}
 	userConns := h.conns[c.Principal.UserID]
 	if h.maxConnsPerUser > 0 && len(userConns) >= h.maxConnsPerUser {
 		h.mu.Unlock()
@@ -121,6 +130,7 @@ func (h *Hub) register(c *Client) error {
 		h.conns[c.Principal.UserID] = userConns
 	}
 	userConns[c.ConnID] = c
+	h.activeWG.Add(1)
 	h.mu.Unlock()
 
 	if wasOffline {
@@ -130,6 +140,8 @@ func (h *Hub) register(c *Client) error {
 }
 
 func (h *Hub) unregister(c *Client) {
+	defer h.activeWG.Done()
+
 	h.mu.Lock()
 	var wentOffline bool
 	if userConns, ok := h.conns[c.Principal.UserID]; ok {
@@ -144,6 +156,39 @@ func (h *Hub) unregister(c *Client) {
 	_ = c.ws.Close()
 	if wentOffline {
 		h.updatePresence(c.Principal.UserID, "offline")
+	}
+}
+
+// CloseAll sends a GoingAway close frame to every active socket and waits up to timeout
+// for unregister / presence updates to drain before the database pool closes.
+func (h *Hub) CloseAll(timeout time.Duration) {
+	h.mu.Lock()
+	h.closed = true
+	targets := make([]*Client, 0)
+	for _, userConns := range h.conns {
+		for _, c := range userConns {
+			targets = append(targets, c)
+		}
+	}
+	h.mu.Unlock()
+
+	closeMsg := websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down")
+	for _, c := range targets {
+		_ = c.ws.WriteControl(websocket.CloseMessage, closeMsg, time.Now().Add(time.Second))
+		_ = c.ws.Close()
+	}
+
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	done := make(chan struct{})
+	go func() {
+		h.activeWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
 	}
 }
 

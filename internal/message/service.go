@@ -34,6 +34,7 @@ type Dispatcher interface {
 // Authorizer verifies external business-app permissions.
 type Authorizer interface {
 	Verify(ctx context.Context, p model.Principal, in authorization.CheckInput) error
+	RequiresAuthz(appKey string) bool
 }
 
 type AttachmentGrant struct {
@@ -423,6 +424,9 @@ func (s *Service) SendSystem(ctx context.Context, appKey string, in SendSystemIn
 		&existing.EditedAt, &existing.DeletedAt,
 	)
 	if err == nil {
+		if existing.ConversationID != in.ConversationID {
+			return nil, ErrInvalidInput
+		}
 		existing.Attachments = []model.Attachment{}
 		return &existing, nil
 	}
@@ -633,7 +637,7 @@ func (s *Service) Edit(ctx context.Context, p model.Principal, msgID uuid.UUID, 
 		return nil, ErrForbidden
 	}
 
-	filenames, err := s.attachmentFilenamesForMessage(ctx, msgID)
+	filenames, err := loadAttachmentFilenamesForMessage(ctx, tx, msgID)
 	if err != nil {
 		return nil, err
 	}

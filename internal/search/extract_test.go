@@ -52,3 +52,33 @@ func TestSnippet(t *testing.T) {
 		t.Fatalf("snippet %q missing target", got)
 	}
 }
+
+func TestExtractPlainTextSkipsReplyPreview(t *testing.T) {
+	raw := json.RawMessage(`{
+		"text": "new answer",
+		"reply_preview": {"text": "old quoted text"}
+	}`)
+	got := ExtractPlainText(raw, nil)
+	if got != "new answer" {
+		t.Fatalf("expected reply_preview skipped, got %q", got)
+	}
+}
+
+func TestSnippetFromOriginalPreservesMongolianFormattingAndCasing(t *testing.T) {
+	original := "Amjil ᠤᠯᠤᠰ\u202Fᠤᠨ ᠪᠠᠢᠨ\u180Eᠠ ᠮᠣᠩᠭᠣᠯ\u180B Message"
+	tokens := ParseQueryTokens("ᠤᠯᠤᠰ ᠤᠨ ᠪᠠᠢᠨᠠ")
+	got := SnippetFromOriginal(original, tokens)
+
+	if !strings.Contains(got, "ᠤᠯᠤᠰ\u202Fᠤᠨ") {
+		t.Fatalf("expected NNBSP preserved in snippet, got %q", got)
+	}
+	if !strings.Contains(got, "ᠪᠠᠢᠨ\u180Eᠠ") {
+		t.Fatalf("expected MVS preserved in snippet, got %q", got)
+	}
+	if !strings.Contains(got, "ᠮᠣᠩᠭᠣᠯ\u180B") {
+		t.Fatalf("expected FVS preserved in snippet, got %q", got)
+	}
+	if !strings.Contains(got, "Amjil") || !strings.Contains(got, "Message") {
+		t.Fatalf("expected original Latin casing preserved, got %q", got)
+	}
+}

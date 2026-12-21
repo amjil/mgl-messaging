@@ -86,6 +86,18 @@ func RuneLen(s string) int {
 	return utf8.RuneCountInString(s)
 }
 
+// AlnumRuneLen counts Unicode letters (including Traditional Mongolian, CJK, Cyrillic, Latin)
+// and digits, matching what pg_trgm indexes as trigram characters.
+func AlnumRuneLen(s string) int {
+	n := 0
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			n++
+		}
+	}
+	return n
+}
+
 // IsASCIIAlnum reports whether s consists solely of ASCII letters or digits.
 func IsASCIIAlnum(s string) bool {
 	if s == "" {
@@ -100,15 +112,12 @@ func IsASCIIAlnum(s string) bool {
 	return true
 }
 
-// AllTokensShorterThan reports whether every token has fewer than n runes.
-func AllTokensShorterThan(tokens []string, n int) bool {
-	if len(tokens) == 0 {
-		return true
-	}
+// HasTokenWithMinAlnum reports whether at least one token contains >= min letter/digit runes.
+func HasTokenWithMinAlnum(tokens []string, min int) bool {
 	for _, t := range tokens {
-		if RuneLen(t) >= n {
-			return false
+		if AlnumRuneLen(t) >= min {
+			return true
 		}
 	}
-	return true
+	return false
 }

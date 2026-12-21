@@ -95,6 +95,18 @@ func ExtractTokenMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// RequiresAuthz reports whether appKey enforces external X-App-Authz verification.
+func (v *Verifier) RequiresAuthz(appKey string) bool {
+	if v == nil {
+		return false
+	}
+	if v.required {
+		return true
+	}
+	_, ok := v.secrets[strings.TrimSpace(appKey)]
+	return ok
+}
+
 func (v *Verifier) Verify(ctx context.Context, p model.Principal, in CheckInput) error {
 	if v == nil {
 		return nil

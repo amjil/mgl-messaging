@@ -53,11 +53,14 @@ func TestEscapeLike(t *testing.T) {
 	}
 }
 
-func TestAllTokensShorterThan(t *testing.T) {
-	if !AllTokensShorterThan([]string{"go", "群"}, 3) {
-		t.Fatal("expected short tokens")
+func TestHasTokenWithMinAlnum(t *testing.T) {
+	if HasTokenWithMinAlnum([]string{"go", "群", "###", "..."}, 3) {
+		t.Fatal("punctuation and short tokens must not satisfy min alnum 3")
 	}
-	if AllTokensShorterThan([]string{"go", "hello"}, 3) {
-		t.Fatal("hello is long enough")
+	if !HasTokenWithMinAlnum([]string{"###", "ᠮᠣᠩᠭᠣᠯ"}, 3) {
+		t.Fatal("Traditional Mongolian word should satisfy min alnum 3")
+	}
+	if !HasTokenWithMinAlnum([]string{"go", "hello"}, 3) {
+		t.Fatal("hello should satisfy min alnum 3")
 	}
 }

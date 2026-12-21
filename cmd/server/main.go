@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -42,9 +43,10 @@ func main() {
 
 	var (
 		bus          *busclient.Client
+		outboxStore  *busoutbox.Store
 		outboxWorker *busoutbox.Worker
+		wg           sync.WaitGroup
 	)
-	outboxStore := busoutbox.NewStore(pool)
 
 	authenticator := auth.NewAuthenticator(pool, auth.AuthenticatorConfig{
 		BaseURL:      cfg.AmjilIDBaseURL,
@@ -80,6 +82,7 @@ func main() {
 			os.Exit(1)
 		}
 
+		outboxStore = busoutbox.NewStore(pool)
 		outboxWorker, err = busoutbox.NewWorker(pool, bus, busoutbox.WorkerConfig{
 			ServiceName: events.ServiceName,
 			Logger:      logger,
@@ -88,7 +91,9 @@ func main() {
 			logger.Error("failed to init outbox worker", "err", err)
 			os.Exit(1)
 		}
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			_ = outboxWorker.Run(ctx)
 		}()
 
@@ -102,6 +107,7 @@ func main() {
 	if outboxWorker != nil {
 		notifier = outboxWorker
 	}
+	// Passing nil outboxStore when EventBusEnabled=false turns Enqueue into a safe no-op.
 	eventPub := events.NewOutboxPublisher(outboxStore, notifier)
 
 	authzVerifier := authorization.NewVerifier(cfg.AuthzSecrets, cfg.AuthzRequired, cfg.AuthzMaxTTL)
@@ -133,6 +139,7 @@ func main() {
 		Addr:              cfg.Addr,
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {
@@ -145,9 +152,12 @@ func main() {
 
 	<-ctx.Done()
 	logger.Info("shutting down mgl-messaging...")
+	hub.CloseAll(3 * time.Second)
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	wg.Wait()
 	if bus != nil {
 		if err := bus.Close(shutdownCtx); err != nil {
 			logger.Warn("event bus close warning", "err", err)

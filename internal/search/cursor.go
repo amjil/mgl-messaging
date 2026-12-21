@@ -16,8 +16,6 @@ type Cursor struct {
 	CreatedAt time.Time `json:"-"`
 	MessageID uuid.UUID `json:"-"`
 	QueryHash string    `json:"qh"`
-	rawTime   string    `json:"t"`
-	rawID     string    `json:"id"`
 }
 
 type cursorWire struct {

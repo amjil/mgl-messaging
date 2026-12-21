@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -27,6 +28,12 @@ var (
 	ErrInvalidApp    = errors.New("invalid or inactive application")
 	ErrInvalidTicket = errors.New("invalid or expired websocket ticket")
 	ErrAuthService   = errors.New("identity service unavailable")
+)
+
+const (
+	maxIntrospectCacheEntries = 10000
+	maxIntrospectBodyBytes    = 64 << 10
+	maxRevokedEntries         = 10000
 )
 
 type AuthenticatorConfig struct {
@@ -49,9 +56,10 @@ type Authenticator struct {
 	cacheTTL     time.Duration
 	devMode      bool
 
-	mu      sync.Mutex
-	tickets map[string]wsTicket
-	cache   map[string]cachedPrincipal
+	mu        sync.Mutex
+	tickets   map[string]wsTicket
+	cache     map[string]cachedPrincipal
+	revokedAt map[uuid.UUID]time.Time
 }
 
 type wsTicket struct {
@@ -105,6 +113,7 @@ func NewAuthenticator(db *pgxpool.Pool, cfg AuthenticatorConfig) *Authenticator 
 		devMode:      cfg.DevMode,
 		tickets:      make(map[string]wsTicket),
 		cache:        make(map[string]cachedPrincipal),
+		revokedAt:    make(map[uuid.UUID]time.Time),
 	}
 }
 
@@ -206,11 +215,11 @@ func (a *Authenticator) introspectToken(ctx context.Context, rawToken string) (u
 	}
 
 	tokenKey := hashToken(rawToken)
-	now := time.Now().UTC()
+	startedAt := time.Now().UTC()
 
 	a.mu.Lock()
 	if entry, ok := a.cache[tokenKey]; ok {
-		if now.Before(entry.ExpiresAt) {
+		if startedAt.Before(entry.ExpiresAt) {
 			apps := append([]string(nil), entry.AllowedApps...)
 			a.mu.Unlock()
 			return entry.UserID, apps, nil
@@ -250,9 +259,11 @@ func (a *Authenticator) introspectToken(ctx context.Context, rawToken string) (u
 	}
 
 	var payload introspectPayload
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	limited := io.LimitReader(resp.Body, maxIntrospectBodyBytes)
+	if err := json.NewDecoder(limited).Decode(&payload); err != nil {
 		return uuid.Nil, nil, fmt.Errorf("%w: decode response: %w", ErrAuthService, err)
 	}
+	now := time.Now().UTC()
 	if !payload.Active || strings.TrimSpace(payload.Sub) == "" {
 		return uuid.Nil, nil, ErrUnauthorized
 	}
@@ -274,15 +285,30 @@ func (a *Authenticator) introspectToken(ctx context.Context, rawToken string) (u
 			exp = tokenExp
 		}
 	}
+
+	a.mu.Lock()
+	if revAt, ok := a.revokedAt[userID]; ok && !revAt.Before(startedAt) {
+		a.mu.Unlock()
+		return uuid.Nil, nil, ErrUnauthorized
+	}
 	if exp.After(now) {
-		a.mu.Lock()
+		if len(a.cache) >= maxIntrospectCacheEntries {
+			for k, entry := range a.cache {
+				if !now.Before(entry.ExpiresAt) {
+					delete(a.cache, k)
+				}
+			}
+			if len(a.cache) >= maxIntrospectCacheEntries {
+				clear(a.cache)
+			}
+		}
 		a.cache[tokenKey] = cachedPrincipal{
 			UserID:      userID,
 			AllowedApps: append([]string(nil), allowedApps...),
 			ExpiresAt:   exp,
 		}
-		a.mu.Unlock()
 	}
+	a.mu.Unlock()
 
 	return userID, allowedApps, nil
 }
@@ -317,8 +343,23 @@ func hashToken(raw string) string {
 
 // InvalidateUser purges all cached introspection entries and pending WS tickets for userID.
 func (a *Authenticator) InvalidateUser(userID uuid.UUID) {
+	if userID == uuid.Nil {
+		return
+	}
+	now := time.Now().UTC()
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	if len(a.revokedAt) >= maxRevokedEntries {
+		cutoff := now.Add(-2 * a.cacheTTL)
+		for uid, ts := range a.revokedAt {
+			if ts.Before(cutoff) {
+				delete(a.revokedAt, uid)
+			}
+		}
+	}
+	a.revokedAt[userID] = now
 
 	for k, v := range a.cache {
 		if v.UserID == userID {

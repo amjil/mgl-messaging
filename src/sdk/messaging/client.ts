@@ -494,7 +494,13 @@ export class MessagingClient {
     );
   }
 
-  async searchMessages(params: MessageSearchParams): Promise<MessageSearchResult> {
+  async searchMessages(
+    params: MessageSearchParams,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MessageSearchResult> {
+    const authz = params.conversation_id
+      ? await this.resolveAuthz({ action: 'message.read', conversationId: params.conversation_id })
+      : undefined;
     const qs = new URLSearchParams();
     qs.set('q', params.q);
     if (params.conversation_id) qs.set('conversation_id', params.conversation_id);
@@ -504,7 +510,13 @@ export class MessagingClient {
     if (params.before) qs.set('before', params.before);
     if (params.limit) qs.set('limit', String(params.limit));
     if (params.cursor) qs.set('cursor', params.cursor);
-    return this.request<MessageSearchResult>('GET', `/api/v1/messages/search?${qs.toString()}`);
+    return this.request<MessageSearchResult>(
+      'GET',
+      `/api/v1/messages/search?${qs.toString()}`,
+      undefined,
+      authz,
+      opts?.signal,
+    );
   }
 
   /**
@@ -644,7 +656,13 @@ export class MessagingClient {
 
   // ---------- Internal Helpers ----------
 
-  private async request<T>(method: string, path: string, body?: unknown, authzToken?: string): Promise<T> {
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    authzToken?: string,
+    signal?: AbortSignal,
+  ): Promise<T> {
     const token = await this.getToken();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -659,6 +677,7 @@ export class MessagingClient {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
     });
 
     if (!res.ok) {

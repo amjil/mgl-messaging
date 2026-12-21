@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"mgl-messaging/internal/authorization"
 	"mgl-messaging/internal/model"
@@ -24,12 +25,17 @@ const (
 	defaultAroundLimit     = 40
 	maxAroundHalf          = 25
 	searchBackfillBatch    = 200
+	searchContextTimeout   = 4 * time.Second
 )
 
 var (
 	ErrShortQueryNeedsScope = errors.New("short queries require conversation_id or conversation_ids")
 	ErrSearchTimeout        = errors.New("search timed out")
 )
+
+type pgxQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
 
 type SearchInput struct {
 	Query           string
@@ -79,6 +85,10 @@ func (s *Service) Search(ctx context.Context, p model.Principal, in SearchInput)
 		return nil, fmt.Errorf("%w: query is empty after normalization", ErrInvalidInput)
 	}
 
+	if in.After != nil && in.Before != nil && in.After.After(*in.Before) {
+		return nil, fmt.Errorf("%w: after must be earlier than or equal to before", ErrInvalidInput)
+	}
+
 	convIDs, err := normalizeSearchConversations(in.ConversationID, in.ConversationIDs)
 	if err != nil {
 		return nil, err
@@ -90,8 +100,31 @@ func (s *Service) Search(ctx context.Context, p model.Principal, in SearchInput)
 				return nil, fmt.Errorf("%w: ascii queries must be at least 2 characters unless scoped to a conversation", ErrInvalidInput)
 			}
 		}
-		if search.AllTokensShorterThan(tokens, 3) {
+		// Require at least one token with >= 3 letter/digit runes so pg_trgm GIN index is engaged
+		// and pure-punctuation strings like "###" cannot force a full table scan.
+		if !search.HasTokenWithMinAlnum(tokens, 3) {
 			return nil, ErrShortQueryNeedsScope
+		}
+	}
+
+	// Enforce business-app ActionChannelRead consistently with List / ListAround.
+	excludeChannels := false
+	if s.authz != nil && s.authz.RequiresAuthz(p.AppKey) {
+		if len(convIDs) == 1 {
+			convType, accessErr := s.ensureAccess(ctx, p, convIDs[0])
+			if accessErr != nil {
+				return nil, accessErr
+			}
+			if convType == "channel" {
+				if authzErr := s.authz.Verify(ctx, p, authorization.CheckInput{
+					Action:         authorization.ActionChannelRead,
+					ConversationID: convIDs[0],
+				}); authzErr != nil {
+					return nil, authzErr
+				}
+			}
+		} else {
+			excludeChannels = true
 		}
 	}
 
@@ -108,45 +141,90 @@ func (s *Service) Search(ctx context.Context, p model.Principal, in SearchInput)
 		return nil, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
 	}
 
-	query, args := buildSearchSQL(p, convIDs, in.SenderID, in.After, in.Before, tokens, cursor, in.Limit+1)
-	rows, err := s.db.Query(ctx, query, args...)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, ErrSearchTimeout
-		}
-		return nil, err
-	}
-	defer rows.Close()
+	searchCtx, cancel := context.WithTimeout(ctx, searchContextTimeout)
+	defer cancel()
 
-	hits := make([]SearchHit, 0, in.Limit)
-	for rows.Next() {
-		var (
-			hit        SearchHit
-			searchText string
-		)
-		if err := rows.Scan(
-			&hit.MessageID, &hit.ConversationID, &hit.Sequence, &hit.SenderID,
-			&hit.MessageType, &searchText, &hit.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		hit.Snippet = search.Snippet(searchText, tokens)
-		hits = append(hits, hit)
-	}
-	if err := rows.Err(); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	tx, err := s.db.BeginTx(searchCtx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		if isSearchTimeoutErr(err, searchCtx) {
 			return nil, ErrSearchTimeout
 		}
 		return nil, err
+	}
+	defer tx.Rollback(context.Background())
+
+	if _, err := tx.Exec(searchCtx, `SET LOCAL statement_timeout = '3500ms'`); err != nil {
+		return nil, err
+	}
+
+	query, args := buildSearchSQL(p, convIDs, excludeChannels, in.SenderID, in.After, in.Before, tokens, cursor, in.Limit+1)
+	rows, err := tx.Query(searchCtx, query, args...)
+	if err != nil {
+		if isSearchTimeoutErr(err, searchCtx) {
+			return nil, ErrSearchTimeout
+		}
+		return nil, err
+	}
+
+	type scannedHit struct {
+		hit        SearchHit
+		content    json.RawMessage
+		searchText string
+	}
+	scanned := make([]scannedHit, 0, in.Limit+1)
+	for rows.Next() {
+		var item scannedHit
+		if scanErr := rows.Scan(
+			&item.hit.MessageID, &item.hit.ConversationID, &item.hit.Sequence, &item.hit.SenderID,
+			&item.hit.MessageType, &item.content, &item.searchText, &item.hit.CreatedAt,
+		); scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		scanned = append(scanned, item)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		if isSearchTimeoutErr(err, searchCtx) {
+			return nil, ErrSearchTimeout
+		}
+		return nil, err
+	}
+
+	hasMore := len(scanned) > in.Limit
+	if hasMore {
+		scanned = scanned[:in.Limit]
+	}
+
+	hitIDs := make([]uuid.UUID, len(scanned))
+	for i := range scanned {
+		hitIDs[i] = scanned[i].hit.MessageID
+	}
+	attNames, err := loadAttachmentFilenames(searchCtx, tx, hitIDs)
+	if err != nil {
+		if isSearchTimeoutErr(err, searchCtx) {
+			return nil, ErrSearchTimeout
+		}
+		return nil, err
+	}
+
+	hits := make([]SearchHit, 0, len(scanned))
+	for _, item := range scanned {
+		origPlain := search.ExtractPlainText(item.content, attNames[item.hit.MessageID])
+		snippet := search.SnippetFromOriginal(origPlain, tokens)
+		if snippet == "" {
+			snippet = search.Snippet(item.searchText, tokens)
+		}
+		item.hit.Snippet = snippet
+		hits = append(hits, item.hit)
 	}
 
 	result := &SearchResult{
 		Items:         hits,
 		MatchedTokens: tokens,
 	}
-	if len(hits) > in.Limit {
-		last := hits[in.Limit-1]
-		result.Items = hits[:in.Limit]
+	if hasMore && len(hits) > 0 {
+		last := hits[len(hits)-1]
 		result.NextCursor = search.EncodeCursor(last.CreatedAt, last.MessageID, fingerprint)
 	}
 	return result, nil
@@ -228,10 +306,7 @@ func (s *Service) ListAround(ctx context.Context, p model.Principal, convID, mes
 	}, nil
 }
 
-// BackfillSearchText fills search_text for historical non-deleted messages.
-// The job is idempotent: it only rewrites rows that still have empty search_text
-// after extraction, and advances by (conversation_id, sequence) so media-only
-// rows are not retried forever within a single run.
+// BackfillSearchText fills search_text for historical non-deleted messages idempotently.
 func (s *Service) BackfillSearchText(ctx context.Context) (updated int, err error) {
 	var (
 		lastConv uuid.UUID
@@ -293,7 +368,7 @@ func (s *Service) BackfillSearchText(ctx context.Context) (updated int, err erro
 		for i, r := range batch {
 			ids[i] = r.id
 		}
-		names, nameErr := s.loadAttachmentFilenames(ctx, ids)
+		names, nameErr := loadAttachmentFilenames(ctx, s.db, ids)
 		if nameErr != nil {
 			return updated, nameErr
 		}
@@ -443,6 +518,7 @@ func normalizeSearchConversations(single *uuid.UUID, many []uuid.UUID) ([]uuid.U
 func buildSearchSQL(
 	p model.Principal,
 	convIDs []uuid.UUID,
+	excludeChannels bool,
 	senderID *uuid.UUID,
 	after, before *time.Time,
 	tokens []string,
@@ -450,7 +526,7 @@ func buildSearchSQL(
 	limit int,
 ) (string, []any) {
 	var b strings.Builder
-	args := make([]any, 0, 8+len(tokens))
+	args := make([]any, 0, 10+len(tokens))
 	arg := func(v any) string {
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
@@ -458,7 +534,7 @@ func buildSearchSQL(
 
 	b.WriteString(`
 		SELECT msg.message_id, msg.conversation_id, msg.sequence, msg.sender_id,
-		       msg.message_type, msg.search_text, msg.created_at
+		       msg.message_type, msg.content, msg.search_text, msg.created_at
 		FROM messages msg
 		JOIN conversation_members cm
 		  ON cm.conversation_id = msg.conversation_id
@@ -476,6 +552,9 @@ func buildSearchSQL(
 		  AND msg.search_text <> ''
 	`)
 
+	if excludeChannels {
+		b.WriteString(" AND c.conversation_type <> 'channel'")
+	}
 	if len(convIDs) > 0 {
 		b.WriteString(" AND msg.conversation_id = ANY(")
 		b.WriteString(arg(convIDs))
@@ -510,12 +589,12 @@ func buildSearchSQL(
 	return b.String(), args
 }
 
-func (s *Service) loadAttachmentFilenames(ctx context.Context, msgIDs []uuid.UUID) (map[uuid.UUID][]string, error) {
+func loadAttachmentFilenames(ctx context.Context, q pgxQuerier, msgIDs []uuid.UUID) (map[uuid.UUID][]string, error) {
 	result := make(map[uuid.UUID][]string, len(msgIDs))
 	if len(msgIDs) == 0 {
 		return result, nil
 	}
-	rows, err := s.db.Query(ctx, `
+	rows, err := q.Query(ctx, `
 		SELECT message_id, metadata
 		FROM message_attachments
 		WHERE message_id = ANY($1)
@@ -537,10 +616,18 @@ func (s *Service) loadAttachmentFilenames(ctx context.Context, msgIDs []uuid.UUI
 	return result, rows.Err()
 }
 
-func (s *Service) attachmentFilenamesForMessage(ctx context.Context, msgID uuid.UUID) ([]string, error) {
-	names, err := s.loadAttachmentFilenames(ctx, []uuid.UUID{msgID})
+func loadAttachmentFilenamesForMessage(ctx context.Context, q pgxQuerier, msgID uuid.UUID) ([]string, error) {
+	names, err := loadAttachmentFilenames(ctx, q, []uuid.UUID{msgID})
 	if err != nil {
 		return nil, err
 	}
 	return names[msgID], nil
+}
+
+func isSearchTimeoutErr(err error, ctx context.Context) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "57014"
 }

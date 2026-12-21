@@ -33,6 +33,10 @@ var skipKeys = map[string]struct{}{
 	"link_url":        {},
 	"link_label":      {},
 	"reply_to":        {},
+	"reply_preview":   {},
+	"quote_preview":   {},
+	"reply_quote":     {},
+	"preview":         {},
 	"html":            {},
 	"checked":         {},
 	"collapsed":       {},
@@ -86,17 +90,11 @@ func collectText(v any, key string, parts *[]string) {
 			collectText(item, key, parts)
 		}
 	case map[string]any:
-		// Prefer stable extraction order: text-bearing keys first, then nested blocks/children.
 		for _, k := range orderedKeys(t) {
 			if _, skip := skipKeys[k]; skip {
 				continue
 			}
-			child := t[k]
-			if _, ok := extractKeys[k]; ok {
-				collectText(child, k, parts)
-				continue
-			}
-			collectText(child, k, parts)
+			collectText(t[k], k, parts)
 		}
 	}
 }

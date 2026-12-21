@@ -103,7 +103,7 @@ func NewRouter(
 		r.Get("/conversations/{conversation_id}/messages", s.handleListMessages)
 		r.Post("/conversations/{conversation_id}/read", s.handleMarkRead)
 
-		r.With(middleware.Timeout(4*time.Second), s.searchRateLimit).Get("/messages/search", s.handleSearchMessages)
+		r.With(s.searchRateLimit).Get("/messages/search", s.handleSearchMessages)
 
 		r.Patch("/messages/{message_id}", s.handleEditMessage)
 		r.Delete("/messages/{message_id}", s.handleRecallMessage)

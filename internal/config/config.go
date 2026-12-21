@@ -55,7 +55,7 @@ func Load() Config {
 		AmjilIDClientSecret:   strings.TrimSpace(os.Getenv("AMJIL_ID_CLIENT_SECRET")),
 		AmjilIDClientAppMap:   parseClientAppMap(os.Getenv("AMJIL_ID_CLIENT_APP_MAP")),
 		AuthCacheTTL:          getEnvDuration("AUTH_INTROSPECT_CACHE_TTL", 30*time.Second),
-		AllowedOrigins:        getEnvList("CORS_ALLOWED_ORIGINS", []string{"*"}),
+		AllowedOrigins:        getEnvList("CORS_ALLOWED_ORIGINS", []string{"http://127.0.0.1:5173", "http://localhost:5173"}),
 		EventBusEnabled:       getEnvBool("EVENT_BUS_ENABLED", false),
 		EventBusEndpoint:      getEnv("MGL_EVENT_BUS_ENDPOINT", "nats://127.0.0.1:4222"),
 		EventBusUser:          getEnv("MGL_EVENT_BUS_USER", "mgl-messaging"),
