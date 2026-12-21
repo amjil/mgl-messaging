@@ -157,6 +157,13 @@ func (s *Service) GetOrCreateDirect(ctx context.Context, p model.Principal, targ
 }
 
 func (s *Service) CreateGroup(ctx context.Context, p model.Principal, title string, memberIDs []uuid.UUID) (uuid.UUID, error) {
+	if s.authz != nil {
+		if err := s.authz.Verify(ctx, p, authorization.CheckInput{
+			Action: authorization.ActionGroupCreate,
+		}); err != nil {
+			return uuid.Nil, err
+		}
+	}
 	return s.createMultiUserConversation(ctx, p, "group", title, memberIDs)
 }
 

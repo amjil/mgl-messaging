@@ -21,6 +21,7 @@ const (
 
 	ActionDirectCreate  = "direct.create"
 	ActionDirectSend    = "direct.send"
+	ActionGroupCreate   = "group.create"
 	ActionChannelCreate = "channel.create"
 	ActionChannelRead   = "channel.read"
 	ActionChannelSend   = "channel.send"
