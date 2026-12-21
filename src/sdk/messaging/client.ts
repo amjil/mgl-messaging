@@ -9,6 +9,9 @@ import type {
   MemberRole,
   MemberRoleUpdatedEvent,
   Message,
+  MessageAroundResult,
+  MessageSearchParams,
+  MessageSearchResult,
   MessagingClientOptions,
   Presence,
   SendMessagePayload,
@@ -456,12 +459,13 @@ export class MessagingClient {
 
   async listMessages(
     conversationId: string,
-    params?: { before_sequence?: number; after_sequence?: number; limit?: number },
+    params?: { before_sequence?: number; after_sequence?: number; around?: string; limit?: number },
   ): Promise<Message[]> {
     const authz = await this.resolveAuthz({ action: 'message.read', conversationId });
     const qs = new URLSearchParams();
     if (params?.before_sequence) qs.set('before_sequence', String(params.before_sequence));
     if (params?.after_sequence) qs.set('after_sequence', String(params.after_sequence));
+    if (params?.around) qs.set('around', params.around);
     if (params?.limit) qs.set('limit', String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     const res = await this.request<{ items: Message[] }>(
@@ -471,6 +475,36 @@ export class MessagingClient {
       authz,
     );
     return res.items ?? [];
+  }
+
+  async listMessagesAround(
+    conversationId: string,
+    messageId: string,
+    limit = 40,
+  ): Promise<MessageAroundResult> {
+    const authz = await this.resolveAuthz({ action: 'message.read', conversationId });
+    const qs = new URLSearchParams();
+    qs.set('around', messageId);
+    qs.set('limit', String(limit));
+    return this.request<MessageAroundResult>(
+      'GET',
+      `/api/v1/conversations/${conversationId}/messages?${qs.toString()}`,
+      undefined,
+      authz,
+    );
+  }
+
+  async searchMessages(params: MessageSearchParams): Promise<MessageSearchResult> {
+    const qs = new URLSearchParams();
+    qs.set('q', params.q);
+    if (params.conversation_id) qs.set('conversation_id', params.conversation_id);
+    if (params.conversation_ids?.length) qs.set('conversation_ids', params.conversation_ids.join(','));
+    if (params.sender_id) qs.set('sender_id', params.sender_id);
+    if (params.after) qs.set('after', params.after);
+    if (params.before) qs.set('before', params.before);
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.cursor) qs.set('cursor', params.cursor);
+    return this.request<MessageSearchResult>('GET', `/api/v1/messages/search?${qs.toString()}`);
   }
 
   /**

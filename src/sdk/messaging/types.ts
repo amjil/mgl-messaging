@@ -115,6 +115,41 @@ export interface Presence {
   last_seen_at: string | null;
 }
 
+export interface MessageSearchHit {
+  message_id: string;
+  conversation_id: string;
+  sequence: number;
+  sender_id: string;
+  message_type: string;
+  snippet: string;
+  created_at: string;
+}
+
+export interface MessageSearchResult {
+  items: MessageSearchHit[];
+  matched_tokens: string[];
+  next_cursor?: string;
+}
+
+export interface MessageSearchParams {
+  q: string;
+  conversation_id?: string;
+  conversation_ids?: string[];
+  sender_id?: string;
+  after?: string;
+  before?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface MessageAroundResult {
+  items: Message[];
+  anchor_message_id: string;
+  anchor_seq: number;
+  has_older: boolean;
+  has_newer: boolean;
+}
+
 export interface SendMessagePayload {
   conversation_id: string;
   client_message_id?: string;

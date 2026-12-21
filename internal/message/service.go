@@ -13,6 +13,7 @@ import (
 	"mgl-messaging/internal/authorization"
 	"mgl-messaging/internal/events"
 	"mgl-messaging/internal/model"
+	"mgl-messaging/internal/search"
 	"mgl-messaging/internal/storageclient"
 )
 
@@ -271,16 +272,8 @@ func (s *Service) Send(ctx context.Context, p model.Principal, in SendInput) (*m
 		Attachments:     make([]model.Attachment, 0, len(in.Attachments)),
 	}
 
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO messages (message_id, conversation_id, sequence, sender_id, client_message_id, message_type, content, reply_to)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING created_at
-	`, msg.MessageID, msg.ConversationID, msg.Sequence, msg.SenderID,
-		msg.ClientMessageID, msg.MessageType, msg.Content, msg.ReplyTo,
-	).Scan(&msg.CreatedAt); err != nil {
-		return nil, err
-	}
-
+	pendingNames := make([]string, 0, len(in.Attachments))
+	pendingMeta := make([]json.RawMessage, 0, len(in.Attachments))
 	for _, att := range in.Attachments {
 		if att.StorageFileID == uuid.Nil {
 			return nil, ErrInvalidAttachment
@@ -292,6 +285,25 @@ func (s *Service) Send(ctx context.Context, p model.Principal, in SendInput) (*m
 			}
 		}
 		meta := mergeAttachmentMetadata(att.Metadata, authoritative)
+		pendingMeta = append(pendingMeta, meta)
+		if name := search.FilenameFromMetadata(meta); name != "" {
+			pendingNames = append(pendingNames, name)
+		}
+	}
+	searchText := search.SearchTextFromContent(in.Content, pendingNames)
+
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO messages (message_id, conversation_id, sequence, sender_id, client_message_id, message_type, content, reply_to, search_text)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING created_at
+	`, msg.MessageID, msg.ConversationID, msg.Sequence, msg.SenderID,
+		msg.ClientMessageID, msg.MessageType, msg.Content, msg.ReplyTo, searchText,
+	).Scan(&msg.CreatedAt); err != nil {
+		return nil, err
+	}
+
+	for i, att := range in.Attachments {
+		meta := pendingMeta[i]
 		attID := uuid.New()
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO message_attachments (attachment_id, message_id, storage_file_id, attachment_type, metadata)
@@ -437,12 +449,13 @@ func (s *Service) SendSystem(ctx context.Context, appKey string, in SendSystemIn
 		Attachments:     []model.Attachment{},
 	}
 
+	searchText := search.SearchTextFromContent(in.Content, nil)
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO messages (message_id, conversation_id, sequence, sender_id, client_message_id, message_type, content)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO messages (message_id, conversation_id, sequence, sender_id, client_message_id, message_type, content, search_text)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING created_at
 	`, msg.MessageID, msg.ConversationID, msg.Sequence, msg.SenderID,
-		msg.ClientMessageID, msg.MessageType, msg.Content,
+		msg.ClientMessageID, msg.MessageType, msg.Content, searchText,
 	).Scan(&msg.CreatedAt); err != nil {
 		return nil, err
 	}
@@ -620,12 +633,18 @@ func (s *Service) Edit(ctx context.Context, p model.Principal, msgID uuid.UUID, 
 		return nil, ErrForbidden
 	}
 
+	filenames, err := s.attachmentFilenamesForMessage(ctx, msgID)
+	if err != nil {
+		return nil, err
+	}
+	searchText := search.SearchTextFromContent(content, filenames)
+
 	var editedAt time.Time
 	if err := tx.QueryRow(ctx, `
-		UPDATE messages SET content = $1, edited_at = NOW()
-		WHERE message_id = $2
+		UPDATE messages SET content = $1, search_text = $2, edited_at = NOW()
+		WHERE message_id = $3
 		RETURNING edited_at
-	`, content, msgID).Scan(&editedAt); err != nil {
+	`, content, searchText, msgID).Scan(&editedAt); err != nil {
 		return nil, err
 	}
 	m.Content = content
@@ -711,7 +730,7 @@ func (s *Service) Recall(ctx context.Context, p model.Principal, msgID uuid.UUID
 
 	var deletedAt time.Time
 	if err := tx.QueryRow(ctx, `
-		UPDATE messages SET deleted_at = NOW() WHERE message_id = $1 RETURNING deleted_at
+		UPDATE messages SET deleted_at = NOW(), search_text = '' WHERE message_id = $1 RETURNING deleted_at
 	`, msgID).Scan(&deletedAt); err != nil {
 		return err
 	}

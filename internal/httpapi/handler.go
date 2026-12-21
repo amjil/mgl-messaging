@@ -22,12 +22,13 @@ import (
 )
 
 type Server struct {
-	db       *pgxpool.Pool
-	auth     *auth.Authenticator
-	convSvc  *conversation.Service
-	msgSvc   *message.Service
-	hub      *realtime.Hub
-	upgrader websocket.Upgrader
+	db            *pgxpool.Pool
+	auth          *auth.Authenticator
+	convSvc       *conversation.Service
+	msgSvc        *message.Service
+	hub           *realtime.Hub
+	upgrader      websocket.Upgrader
+	searchLimiter *RateLimiter
 }
 
 func NewRouter(
@@ -41,11 +42,12 @@ func NewRouter(
 	maxBodyBytes int64,
 ) http.Handler {
 	s := &Server{
-		db:      db,
-		auth:    a,
-		convSvc: convSvc,
-		msgSvc:  msgSvc,
-		hub:     hub,
+		db:            db,
+		auth:          a,
+		convSvc:       convSvc,
+		msgSvc:        msgSvc,
+		hub:           hub,
+		searchLimiter: NewRateLimiter(10, 20),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -100,6 +102,8 @@ func NewRouter(
 		r.Post("/conversations/{conversation_id}/messages", s.handleSendMessage)
 		r.Get("/conversations/{conversation_id}/messages", s.handleListMessages)
 		r.Post("/conversations/{conversation_id}/read", s.handleMarkRead)
+
+		r.With(middleware.Timeout(4*time.Second), s.searchRateLimit).Get("/messages/search", s.handleSearchMessages)
 
 		r.Patch("/messages/{message_id}", s.handleEditMessage)
 		r.Delete("/messages/{message_id}", s.handleRecallMessage)
@@ -456,6 +460,22 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid conversation_id")
 		return
 	}
+	if aroundRaw := strings.TrimSpace(r.URL.Query().Get("around")); aroundRaw != "" {
+		aroundID, parseErr := uuid.Parse(aroundRaw)
+		if parseErr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid around")
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		result, aroundErr := s.msgSvc.ListAround(r.Context(), p, convID, aroundID, limit)
+		if aroundErr != nil {
+			handleServiceErr(w, aroundErr)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+
 	beforeSeq, _ := strconv.ParseInt(r.URL.Query().Get("before_sequence"), 10, 64)
 	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after_sequence"), 10, 64)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -466,6 +486,98 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleSearchMessages(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	q := r.URL.Query()
+
+	in := message.SearchInput{
+		Query:  q.Get("q"),
+		Cursor: q.Get("cursor"),
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+		in.Limit = limit
+	}
+	if raw := strings.TrimSpace(q.Get("conversation_id")); raw != "" {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid conversation_id")
+			return
+		}
+		in.ConversationID = &id
+	}
+	if raw := strings.TrimSpace(q.Get("conversation_ids")); raw != "" {
+		ids, err := parseUUIDCSV(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid conversation_ids")
+			return
+		}
+		in.ConversationIDs = ids
+	}
+	if raw := strings.TrimSpace(q.Get("sender_id")); raw != "" {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid sender_id")
+			return
+		}
+		in.SenderID = &id
+	}
+	if raw := strings.TrimSpace(q.Get("after")); raw != "" {
+		ts, err := parseRFC3339(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid after")
+			return
+		}
+		in.After = &ts
+	}
+	if raw := strings.TrimSpace(q.Get("before")); raw != "" {
+		ts, err := parseRFC3339(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid before")
+			return
+		}
+		in.Before = &ts
+	}
+
+	result, err := s.msgSvc.Search(r.Context(), p, in)
+	if err != nil {
+		handleServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func parseUUIDCSV(raw string) ([]uuid.UUID, error) {
+	parts := strings.Split(raw, ",")
+	out := make([]uuid.UUID, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, err := uuid.Parse(part)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("empty conversation_ids")
+	}
+	return out, nil
+}
+
+func parseRFC3339(raw string) (time.Time, error) {
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts, nil
+	}
+	return time.Parse(time.RFC3339, raw)
 }
 
 func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
@@ -557,8 +669,10 @@ func (s *Server) handleGetPresence(w http.ResponseWriter, r *http.Request) {
 
 func handleServiceErr(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, conversation.ErrInvalidInput), errors.Is(err, message.ErrInvalidInput):
+	case errors.Is(err, conversation.ErrInvalidInput), errors.Is(err, message.ErrInvalidInput), errors.Is(err, message.ErrShortQueryNeedsScope):
 		writeErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, message.ErrSearchTimeout):
+		writeErr(w, http.StatusGatewayTimeout, err.Error())
 	case errors.Is(err, conversation.ErrLimitExceeded):
 		writeErr(w, http.StatusUnprocessableEntity, err.Error())
 	case errors.Is(err, conversation.ErrOwnerMustTransfer):
