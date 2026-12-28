@@ -32,3 +32,9 @@ export type { MessagingEventMap } from './client';
 
 export { OfflineOutbox } from './outbox';
 export { useMessaging } from './useMessaging';
+
+export * from './voice/protocol';
+export * from './voice/storage';
+export * from './voice/useVoiceRecorder';
+export * from './voice/useVoicePlayer';
+export * from './voice/useVoiceHoldGesture';

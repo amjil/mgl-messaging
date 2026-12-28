@@ -1,0 +1,570 @@
+/* Shared Vertical-LR Voice Bubble & 60s Recorder Styles (@mgl-messaging) */
+.mgl-voice-bubble {
+  writing-mode: horizontal-tb;
+  -webkit-writing-mode: horizontal-tb;
+  flex: 0 0 auto;
+  width: 3.1rem;
+  height: min(14.5rem, 100%);
+  min-height: 9rem;
+  padding: 0.48rem 0.36rem;
+  border-radius: 1rem;
+  border: 1px solid var(--mn-line-strong, rgba(30, 58, 138, 0.18));
+  background: var(--mn-surface, #ffffff);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  box-sizing: border-box;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.mgl-voice-bubble.is-mine {
+  background: color-mix(in srgb, var(--mn-accent, #2563eb) 9%, var(--mn-surface, #ffffff));
+  border-color: color-mix(in srgb, var(--mn-accent, #2563eb) 34%, transparent);
+}
+
+.mgl-voice-bubble.is-playing {
+  border-color: var(--mn-accent, #2563eb);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--mn-accent, #2563eb) 18%, transparent);
+}
+
+.mgl-voice-play {
+  flex: 0 0 auto;
+  width: 2.05rem;
+  height: 2.05rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--mn-accent, #2563eb), var(--mn-indigo, #4f46e5));
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 3px 10px color-mix(in srgb, var(--mn-accent, #2563eb) 28%, transparent);
+  transition: transform 120ms ease, opacity 120ms ease;
+}
+
+.mgl-voice-play:active:not(:disabled) {
+  transform: scale(0.93);
+}
+
+.mgl-voice-play:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.mgl-voice-spinner {
+  width: 0.9rem;
+  height: 0.9rem;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+  animation: mgl-voice-spin 0.8s linear infinite;
+}
+
+@keyframes mgl-voice-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.mgl-voice-wave {
+  flex: 1 1 0;
+  min-height: 3.5rem;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  padding: 0.15rem 0.1rem;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.mgl-voice-bubble.is-playing .mgl-voice-wave {
+  touch-action: none;
+}
+
+.mgl-voice-bar {
+  display: block;
+  height: 2.5px;
+  min-width: 22%;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mn-accent, #2563eb) 28%, transparent);
+  transition: background-color 120ms ease, width 90ms linear;
+}
+
+.mgl-voice-bar.is-active {
+  background: var(--mn-accent, #2563eb);
+}
+
+.mgl-voice-meta {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.2rem;
+}
+
+.mgl-voice-time {
+  font-family: var(--mn-font-ui, system-ui, sans-serif);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--mn-muted, #5f7490);
+  line-height: 1;
+}
+
+.mgl-voice-bubble.is-playing .mgl-voice-time {
+  color: var(--mn-accent-deep, var(--mn-accent, #1d4ed8));
+}
+
+.mgl-voice-speed {
+  border: 1px solid var(--mn-line-strong, rgba(30, 58, 138, 0.18));
+  border-radius: 999px;
+  padding: 0.08rem 0.32rem;
+  background: var(--mn-surface, #ffffff);
+  color: var(--mn-accent-deep, var(--mn-accent, #1d4ed8));
+  font-family: var(--mn-font-ui, system-ui, sans-serif);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+/* Composer voice recording & preview panel */
+.mgl-voice-recorder {
+  writing-mode: horizontal-tb;
+  -webkit-writing-mode: horizontal-tb;
+  padding: 0.6rem 0.45rem;
+  border-radius: 0.85rem;
+  border: 1px solid var(--mn-line-strong, rgba(30, 58, 138, 0.18));
+  background: var(--mn-surface, #ffffff);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+  box-sizing: border-box;
+}
+
+.mgl-voice-recorder.is-recording {
+  border-color: color-mix(in srgb, var(--mn-danger, #dc2626) 45%, transparent);
+  background: color-mix(in srgb, var(--mn-danger, #dc2626) 6%, var(--mn-surface, #ffffff));
+}
+
+.mgl-voice-recorder.is-warning {
+  border-color: var(--mn-danger, #dc2626);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mn-danger, #dc2626) 16%, transparent);
+}
+
+.mgl-voice-rec-head {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.mgl-voice-rec-dot {
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 50%;
+  background: var(--mn-danger, #dc2626);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--mn-danger, #dc2626) 20%, transparent);
+  animation: mgl-voice-pulse 1s ease-in-out infinite;
+}
+
+@keyframes mgl-voice-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.86);
+  }
+}
+
+.mgl-voice-rec-timer {
+  font-family: var(--mn-font-ui, system-ui, sans-serif);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--mn-text, #152238);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  line-height: 1.2;
+}
+
+.mgl-voice-rec-timer small {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--mn-muted, #5f7490);
+}
+
+.mgl-voice-recorder.is-warning .mgl-voice-rec-timer {
+  color: var(--mn-danger, #dc2626);
+}
+
+.mgl-voice-wave--live {
+  max-width: 3.4rem;
+  cursor: default;
+}
+
+.mgl-voice-recorder.is-recording .mgl-voice-bar.is-active {
+  background: var(--mn-danger, #dc2626);
+}
+
+.mgl-voice-rec-hint {
+  writing-mode: vertical-lr;
+  -webkit-writing-mode: vertical-lr;
+  font-size: 13px;
+  color: var(--mn-muted, #5f7490);
+  max-height: 6.5rem;
+  overflow: hidden;
+}
+
+.mgl-voice-err {
+  margin: 0;
+  padding: 0.25rem 0.35rem;
+  border-radius: 0.45rem;
+  background: color-mix(in srgb, var(--mn-danger, #dc2626) 10%, transparent);
+  color: var(--mn-danger, #dc2626);
+  font-family: var(--mn-font-ui, system-ui, sans-serif);
+  font-size: 11px;
+  line-height: 1.3;
+  text-align: center;
+}
+
+@media (max-width: 768px) {
+  .mgl-voice-bubble {
+    width: 2.95rem;
+    min-height: 8.5rem;
+  }
+}
+
+/* Hold-to-Talk Trigger Button Guard (prevent Android Chrome long-press menu / scroll) */
+.mgl-voice-hold-btn {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.mgl-voice-hold-btn.is-holding {
+  background: var(--mn-danger, #dc2626) !important;
+  color: #ffffff !important;
+  transform: scale(1.12);
+  box-shadow: 0 0 0 8px color-mix(in srgb, var(--mn-danger, #dc2626) 24%, transparent);
+}
+
+/* Mobile Quick Hold-to-Talk Voice FAB (stacked right above the compose FAB) */
+.mgl-voice-quick-fab {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  .mgl-voice-quick-fab {
+    position: absolute;
+    right: calc(0.75rem + var(--mn-safe-right, 0px));
+    bottom: calc(4.35rem + var(--mn-safe-bottom, 0px));
+    z-index: 19;
+    width: 2.95rem;
+    height: 2.95rem;
+    padding: 0;
+    border: 1px solid var(--mn-line-strong, rgba(30, 58, 138, 0.2));
+    border-radius: 0.95rem;
+    background: var(--mn-surface, #ffffff);
+    color: var(--mn-accent, #2563eb);
+    box-shadow: 0 6px 18px rgba(15, 28, 52, 0.16);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: transform 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .mgl-voice-quick-fab:active {
+    transform: scale(0.95);
+  }
+
+  .mgl-voice-quick-fab.is-holding {
+    transform: scale(1.12);
+    box-shadow: 0 0 0 8px color-mix(in srgb, var(--mn-danger, #dc2626) 24%, transparent);
+  }
+}
+
+/* Short-tap vertical Mongolian hint pill */
+.mgl-voice-hint-toast {
+  position: fixed;
+  right: calc(4.25rem + var(--mn-safe-right, 0px));
+  bottom: calc(4.15rem + var(--mn-safe-bottom, 0px));
+  z-index: 590;
+  writing-mode: vertical-lr;
+  -webkit-writing-mode: vertical-lr;
+  text-orientation: mixed;
+  padding: 0.7rem 0.48rem;
+  border-radius: 0.85rem;
+  background: rgba(15, 28, 52, 0.9);
+  color: #ffffff;
+  font-family: var(--mn-font-script, serif);
+  font-size: 14.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 8px 24px rgba(15, 28, 52, 0.24);
+}
+
+/* Floating Hold / Lock / Preview Recording HUD */
+.mgl-voice-hud-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 540;
+  writing-mode: horizontal-tb;
+  -webkit-writing-mode: horizontal-tb;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  /* Holding mode: float in middle-upper viewport, completely clear of bottom-right thumb & FAB */
+  justify-content: center;
+  padding: 1rem 1rem calc(6.5rem + var(--mn-safe-bottom, 0px));
+  background: rgba(10, 18, 34, 0.26);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  pointer-events: none;
+  box-sizing: border-box;
+}
+
+/* Hands-free Locked / Preview mode: dock comfortably near bottom thumb zone */
+.mgl-voice-hud-backdrop.is-interactive {
+  justify-content: flex-end;
+  padding-bottom: calc(1.5rem + var(--mn-safe-bottom, 0px));
+  pointer-events: auto;
+}
+
+.mgl-voice-hud-card {
+  writing-mode: vertical-lr;
+  -webkit-writing-mode: vertical-lr;
+  text-orientation: mixed;
+  display: flex;
+  flex-direction: column; /* left -> right: status | waveform | guides/actions */
+  align-items: stretch;
+  gap: 0.75rem;
+  height: min(16.5rem, calc(var(--mn-vh, 100dvh) - 11rem));
+  min-height: 12.5rem;
+  width: auto;
+  max-width: calc(100vw - 2rem);
+  padding: 0.9rem 0.8rem;
+  border-radius: 1.15rem;
+  background: var(--mn-surface, #ffffff);
+  border: 1.5px solid var(--mn-line-strong, rgba(30, 58, 138, 0.18));
+  box-shadow: 0 18px 46px rgba(10, 18, 34, 0.26);
+  box-sizing: border-box;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.mgl-voice-hud-card.is-cancelling {
+  border-color: var(--mn-danger, #dc2626);
+  background: color-mix(in srgb, var(--mn-danger, #dc2626) 8%, var(--mn-surface, #ffffff));
+}
+
+.mgl-voice-hud-card.is-warning {
+  border-color: var(--mn-danger, #dc2626);
+}
+
+/* Column 1: Status dot, upright timer & Mongolian label */
+.mgl-voice-hud-status-col {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: row; /* top -> bottom in vertical-lr */
+  align-items: center;
+  gap: 0.5rem;
+  padding-right: 0.65rem;
+  border-right: 1px solid var(--mn-line, rgba(30, 58, 138, 0.1));
+}
+
+.mgl-voice-hud-timer {
+  writing-mode: horizontal-tb;
+  font-family: var(--mn-font-ui, system-ui, sans-serif);
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--mn-text, #152238);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  line-height: 1.15;
+}
+
+.mgl-voice-hud-timer small {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--mn-muted, #5f7490);
+}
+
+.mgl-voice-hud-countdown {
+  writing-mode: horizontal-tb;
+  font-family: var(--mn-font-ui, system-ui, sans-serif);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 0.12rem 0.35rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mn-danger, #dc2626) 14%, transparent);
+  color: var(--mn-danger, #dc2626);
+}
+
+.mgl-voice-hud-label {
+  margin-inline-start: auto;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--mn-muted, #5f7490);
+  white-space: nowrap;
+}
+
+.mgl-voice-hud-card.is-cancelling .mgl-voice-hud-timer,
+.mgl-voice-hud-card.is-cancelling .mgl-voice-hud-label,
+.mgl-voice-hud-card.is-warning .mgl-voice-hud-timer {
+  color: var(--mn-danger, #dc2626);
+}
+
+/* Column 2: Sleek thin vertical waveform bars */
+.mgl-voice-hud-wave {
+  writing-mode: horizontal-tb;
+  -webkit-writing-mode: horizontal-tb;
+  flex: 0 0 2.75rem;
+  width: 2.75rem;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  padding: 0.2rem 0.1rem;
+  box-sizing: border-box;
+}
+
+.mgl-voice-hud-bar {
+  flex: 0 0 3px;
+  height: 3px;
+  min-width: 22%;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mn-accent, #2563eb) 28%, transparent);
+  transition: width 75ms linear, background-color 120ms ease;
+}
+
+.mgl-voice-hud-bar.is-live {
+  background: var(--mn-accent, #2563eb);
+}
+
+.mgl-voice-hud-card.is-cancelling .mgl-voice-hud-bar.is-live {
+  background: var(--mn-danger, #dc2626);
+}
+
+/* Column 3A: Vertical gesture guide pills */
+.mgl-voice-hud-guides,
+.mgl-voice-hud-actions {
+  flex: 0 0 auto;
+  height: 100%;
+  display: flex;
+  flex-direction: column; /* left -> right columns */
+  align-items: stretch;
+  gap: 0.45rem;
+  padding-left: 0.65rem;
+  border-left: 1px solid var(--mn-line, rgba(30, 58, 138, 0.1));
+}
+
+.mgl-voice-guide-pill {
+  flex: 0 0 auto;
+  width: 2.55rem;
+  height: 100%;
+  padding: 0.6rem 0.3rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--mn-line, rgba(30, 58, 138, 0.12));
+  background: color-mix(in srgb, var(--mn-muted, #5f7490) 8%, transparent);
+  color: var(--mn-muted, #5f7490);
+  font-size: 14.5px;
+  font-weight: 600;
+  display: inline-flex;
+  flex-direction: row; /* top icon, vertical Mongolian text below */
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  white-space: nowrap;
+  box-sizing: border-box;
+  transition: transform 100ms ease, background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.mgl-voice-guide-ico {
+  writing-mode: horizontal-tb;
+  font-family: var(--mn-font-ui, system-ui, sans-serif);
+  font-size: 13px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.mgl-voice-guide-pill.is-cancel-hot {
+  background: var(--mn-danger, #dc2626);
+  border-color: transparent;
+  color: #ffffff;
+  transform: scale(1.04);
+}
+
+.mgl-voice-guide-pill.is-lock-hot {
+  background: var(--mn-accent, #2563eb);
+  border-color: transparent;
+  color: #ffffff;
+  transform: scale(1.04);
+}
+
+/* Column 3B: Hands-free Locked / Preview vertical action buttons */
+.mgl-voice-hud-btn {
+  writing-mode: vertical-lr;
+  -webkit-writing-mode: vertical-lr;
+  text-orientation: mixed;
+  flex: 0 0 auto;
+  width: 2.65rem;
+  height: 100%;
+  padding: 0.65rem 0.3rem;
+  border-radius: 0.8rem;
+  border: 1px solid var(--mn-line-strong, rgba(30, 58, 138, 0.18));
+  background: var(--mn-surface, #ffffff);
+  color: var(--mn-text, #152238);
+  font-size: 15px;
+  font-weight: 600;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  white-space: nowrap;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: transform 120ms ease, opacity 120ms ease;
+}
+
+.mgl-voice-hud-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.mgl-voice-hud-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.mgl-voice-hud-btn.is-danger {
+  color: var(--mn-danger, #dc2626);
+  border-color: color-mix(in srgb, var(--mn-danger, #dc2626) 38%, transparent);
+}
+
+.mgl-voice-hud-btn.is-primary {
+  background: linear-gradient(135deg, var(--mn-accent, #2563eb), var(--mn-indigo, #4f46e5));
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--mn-accent, #2563eb) 32%, transparent);
+}
