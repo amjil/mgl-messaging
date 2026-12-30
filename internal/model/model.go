@@ -13,19 +13,32 @@ type Principal struct {
 	AppKey string
 }
 
+type LastMessagePreview struct {
+	MessageID       uuid.UUID  `json:"message_id"`
+	Sequence        int64      `json:"sequence"`
+	SenderID        uuid.UUID  `json:"sender_id"`
+	MessageType     string     `json:"message_type"`
+	Preview         string     `json:"preview,omitempty"`
+	IsVoice         bool       `json:"is_voice,omitempty"`
+	VoiceDurationMs int        `json:"voice_duration_ms,omitempty"`
+	DeletedAt       *time.Time `json:"deleted_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+}
+
 type Conversation struct {
-	ConversationID   uuid.UUID  `json:"conversation_id"`
-	AppScope         string     `json:"app_scope"`
-	ConversationType string     `json:"conversation_type"`
-	Title            *string    `json:"title,omitempty"`
-	AvatarFileID     *uuid.UUID `json:"avatar_file_id,omitempty"`
-	SharingPolicy    string     `json:"sharing_policy"`
-	LastSequence     int64      `json:"last_sequence"`
-	CreatedBy        uuid.UUID  `json:"created_by"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
-	LastReadSeq      int64      `json:"last_read_sequence,omitempty"`
-	LastDeliveredSeq int64      `json:"last_delivered_sequence,omitempty"`
+	ConversationID   uuid.UUID           `json:"conversation_id"`
+	AppScope         string              `json:"app_scope"`
+	ConversationType string              `json:"conversation_type"`
+	Title            *string             `json:"title,omitempty"`
+	AvatarFileID     *uuid.UUID          `json:"avatar_file_id,omitempty"`
+	SharingPolicy    string              `json:"sharing_policy"`
+	LastSequence     int64               `json:"last_sequence"`
+	CreatedBy        uuid.UUID           `json:"created_by"`
+	CreatedAt        time.Time           `json:"created_at"`
+	UpdatedAt        time.Time           `json:"updated_at"`
+	LastReadSeq      int64               `json:"last_read_sequence,omitempty"`
+	LastDeliveredSeq int64               `json:"last_delivered_sequence,omitempty"`
+	LastMessage      *LastMessagePreview `json:"last_message,omitempty"`
 }
 
 type ConversationMember struct {

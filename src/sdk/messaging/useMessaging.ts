@@ -6,6 +6,7 @@ import type {
   ConnectionState,
   Conversation,
   ConversationMember,
+  LastMessagePreview,
   MemberAddedEvent,
   MemberRemovedEvent,
   MemberRole,
@@ -30,6 +31,47 @@ function sortMembers(list: ConversationMember[]): ConversationMember[] {
     if (diff !== 0) return diff;
     return a.joined_at.localeCompare(b.joined_at);
   });
+}
+
+function buildLastMessagePreview(msg: Message): LastMessagePreview {
+  const base: LastMessagePreview = {
+    message_id: msg.message_id,
+    sequence: msg.sequence,
+    sender_id: msg.sender_id,
+    message_type: msg.message_type,
+    deleted_at: msg.deleted_at,
+    created_at: msg.created_at,
+  };
+  if (msg.deleted_at) return base;
+
+  const content = (msg.content ?? {}) as Record<string, unknown>;
+  const voiceObj = content.voice as { duration_ms?: unknown } | undefined;
+  const hasVoiceAtt = (msg.attachments ?? []).some(
+    (a) => a.metadata?.kind === 'voice' || a.attachment_type === 'audio' || a.attachment_type === 'voice',
+  );
+  if (voiceObj || hasVoiceAtt) {
+    const dur = Number(voiceObj?.duration_ms ?? msg.attachments?.[0]?.metadata?.duration_ms ?? 0);
+    return {
+      ...base,
+      is_voice: true,
+      ...(Number.isFinite(dur) && dur > 0 ? { voice_duration_ms: Math.round(dur) } : {}),
+    };
+  }
+
+  if (msg.message_type === 'shared_post' || content.type === 'shared_post') {
+    const raw = String(content.excerpt || content.author_name || '').trim();
+    return {
+      ...base,
+      message_type: 'shared_post',
+      preview: raw ? Array.from(raw).slice(0, 80).join('') : '',
+    };
+  }
+
+  const rawText = String(content.text || content.title || '').replace(/[\r\n\t]+/g, ' ').trim();
+  if (rawText) {
+    base.preview = Array.from(rawText).slice(0, 80).join('');
+  }
+  return base;
 }
 
 export function useMessaging(options: MessagingClientOptions) {
@@ -200,8 +242,22 @@ export function useMessaging(options: MessagingClientOptions) {
     maxSeqByConv.set(convId, maxSeq);
 
     const conv = conversations.value.find((c) => c.conversation_id === convId);
-    if (conv && maxSeq > conv.last_sequence) {
-      conv.last_sequence = maxSeq;
+    if (conv) {
+      if (maxSeq > conv.last_sequence) {
+        conv.last_sequence = maxSeq;
+      }
+      let latestMsg: Message | undefined;
+      bucket.forEach((m) => {
+        if (!latestMsg || m.sequence > latestMsg.sequence) {
+          latestMsg = m;
+        }
+      });
+      if (latestMsg && latestMsg.sequence >= (conv.last_message?.sequence ?? 0)) {
+        conv.last_message = buildLastMessagePreview(latestMsg);
+        if (latestMsg.created_at > conv.updated_at) {
+          conv.updated_at = latestMsg.created_at;
+        }
+      }
     }
     rebuildConversationList(convId);
   }

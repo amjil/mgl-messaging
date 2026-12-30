@@ -21,6 +21,18 @@ export interface AttachmentGrant {
   expires_at: string;
 }
 
+export interface LastMessagePreview {
+  message_id: string;
+  sequence: number;
+  sender_id: string;
+  message_type: string;
+  preview?: string;
+  is_voice?: boolean;
+  voice_duration_ms?: number;
+  deleted_at?: string | null;
+  created_at: string;
+}
+
 export interface Conversation {
   conversation_id: string;
   app_scope: string;
@@ -34,6 +46,7 @@ export interface Conversation {
   updated_at: string;
   last_read_sequence?: number;
   last_delivered_sequence?: number;
+  last_message?: LastMessagePreview | null;
 }
 
 export interface Message {

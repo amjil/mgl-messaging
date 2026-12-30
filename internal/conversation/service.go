@@ -2,7 +2,9 @@ package conversation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,6 +14,7 @@ import (
 	"mgl-messaging/internal/authorization"
 	"mgl-messaging/internal/events"
 	"mgl-messaging/internal/model"
+	"mgl-messaging/internal/search"
 )
 
 var (
@@ -459,9 +462,20 @@ func (s *Service) List(ctx context.Context, p model.Principal, convType string, 
 	query := `
 		SELECT c.conversation_id, c.app_scope, c.conversation_type, c.title,
 		       c.avatar_file_id, c.sharing_policy, c.last_sequence, c.created_by,
-		       c.created_at, c.updated_at, m.last_read_sequence, m.last_delivered_sequence
+		       c.created_at, c.updated_at, m.last_read_sequence, m.last_delivered_sequence,
+		       lm.message_id, lm.sequence, lm.sender_id, lm.message_type,
+		       CASE WHEN lm.deleted_at IS NULL THEN lm.content ELSE NULL END,
+		       lm.deleted_at, lm.created_at
 		FROM conversations c
 		JOIN conversation_members m ON m.conversation_id = c.conversation_id
+		LEFT JOIN LATERAL (
+			SELECT msg.message_id, msg.sequence, msg.sender_id, msg.message_type,
+			       msg.content, msg.deleted_at, msg.created_at
+			FROM messages msg
+			WHERE msg.conversation_id = c.conversation_id
+			ORDER BY msg.sequence DESC
+			LIMIT 1
+		) lm ON TRUE
 		WHERE m.user_id = $1
 		  AND m.left_at IS NULL
 		  AND c.archived_at IS NULL
@@ -479,12 +493,8 @@ func (s *Service) List(ctx context.Context, p model.Principal, convType string, 
 
 	list := make([]model.Conversation, 0)
 	for rows.Next() {
-		var c model.Conversation
-		if err := rows.Scan(
-			&c.ConversationID, &c.AppScope, &c.ConversationType, &c.Title,
-			&c.AvatarFileID, &c.SharingPolicy, &c.LastSequence, &c.CreatedBy,
-			&c.CreatedAt, &c.UpdatedAt, &c.LastReadSeq, &c.LastDeliveredSeq,
-		); err != nil {
+		c, err := scanConversationWithLastMessage(rows)
+		if err != nil {
 			return nil, err
 		}
 		list = append(list, c)
@@ -493,23 +503,31 @@ func (s *Service) List(ctx context.Context, p model.Principal, convType string, 
 }
 
 func (s *Service) Get(ctx context.Context, p model.Principal, convID uuid.UUID) (*model.Conversation, error) {
-	var c model.Conversation
-	err := s.db.QueryRow(ctx, `
+	row := s.db.QueryRow(ctx, `
 		SELECT c.conversation_id, c.app_scope, c.conversation_type, c.title,
 		       c.avatar_file_id, c.sharing_policy, c.last_sequence, c.created_by,
-		       c.created_at, c.updated_at, m.last_read_sequence, m.last_delivered_sequence
+		       c.created_at, c.updated_at, m.last_read_sequence, m.last_delivered_sequence,
+		       lm.message_id, lm.sequence, lm.sender_id, lm.message_type,
+		       CASE WHEN lm.deleted_at IS NULL THEN lm.content ELSE NULL END,
+		       lm.deleted_at, lm.created_at
 		FROM conversations c
 		JOIN conversation_members m ON m.conversation_id = c.conversation_id
+		LEFT JOIN LATERAL (
+			SELECT msg.message_id, msg.sequence, msg.sender_id, msg.message_type,
+			       msg.content, msg.deleted_at, msg.created_at
+			FROM messages msg
+			WHERE msg.conversation_id = c.conversation_id
+			ORDER BY msg.sequence DESC
+			LIMIT 1
+		) lm ON TRUE
 		WHERE c.conversation_id = $1
 		  AND m.user_id = $2
 		  AND m.left_at IS NULL
 		  AND c.archived_at IS NULL
 		  AND (c.app_scope = $3 OR c.sharing_policy = 'shared')
-	`, convID, p.UserID, p.AppKey).Scan(
-		&c.ConversationID, &c.AppScope, &c.ConversationType, &c.Title,
-		&c.AvatarFileID, &c.SharingPolicy, &c.LastSequence, &c.CreatedBy,
-		&c.CreatedAt, &c.UpdatedAt, &c.LastReadSeq, &c.LastDeliveredSeq,
-	)
+	`, convID, p.UserID, p.AppKey)
+
+	c, err := scanConversationWithLastMessage(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -517,6 +535,110 @@ func (s *Service) Get(ctx context.Context, p model.Principal, convID uuid.UUID) 
 		return nil, err
 	}
 	return &c, nil
+}
+
+type convRowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanConversationWithLastMessage(row convRowScanner) (model.Conversation, error) {
+	var (
+		c           model.Conversation
+		lmID        *uuid.UUID
+		lmSeq       *int64
+		lmSenderID  *uuid.UUID
+		lmType      *string
+		lmContent   []byte
+		lmDeletedAt *time.Time
+		lmCreatedAt *time.Time
+	)
+	if err := row.Scan(
+		&c.ConversationID, &c.AppScope, &c.ConversationType, &c.Title,
+		&c.AvatarFileID, &c.SharingPolicy, &c.LastSequence, &c.CreatedBy,
+		&c.CreatedAt, &c.UpdatedAt, &c.LastReadSeq, &c.LastDeliveredSeq,
+		&lmID, &lmSeq, &lmSenderID, &lmType, &lmContent, &lmDeletedAt, &lmCreatedAt,
+	); err != nil {
+		return c, err
+	}
+	if lmID != nil && lmSeq != nil && lmSenderID != nil && lmType != nil && lmCreatedAt != nil {
+		c.LastMessage = buildLastMessagePreview(
+			*lmID, *lmSeq, *lmSenderID, *lmType, lmContent, lmDeletedAt, *lmCreatedAt,
+		)
+	}
+	return c, nil
+}
+
+func buildLastMessagePreview(
+	id uuid.UUID,
+	seq int64,
+	senderID uuid.UUID,
+	msgType string,
+	rawContent []byte,
+	deletedAt *time.Time,
+	createdAt time.Time,
+) *model.LastMessagePreview {
+	lm := &model.LastMessagePreview{
+		MessageID:   id,
+		Sequence:    seq,
+		SenderID:    senderID,
+		MessageType: msgType,
+		DeletedAt:   deletedAt,
+		CreatedAt:   createdAt,
+	}
+	if deletedAt != nil || len(rawContent) == 0 {
+		return lm
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal(rawContent, &obj); err == nil {
+		if voiceObj, ok := obj["voice"].(map[string]any); ok {
+			lm.IsVoice = true
+			if dur, ok := voiceObj["duration_ms"].(float64); ok && dur > 0 {
+				lm.VoiceDurationMs = int(dur)
+			}
+			return lm
+		}
+		if msgType == "shared_post" || obj["type"] == "shared_post" {
+			lm.MessageType = "shared_post"
+			if excerpt, ok := obj["excerpt"].(string); ok && strings.TrimSpace(excerpt) != "" {
+				lm.Preview = truncatePreviewRunes(excerpt, 80)
+				return lm
+			}
+			if author, ok := obj["author_name"].(string); ok && strings.TrimSpace(author) != "" {
+				lm.Preview = truncatePreviewRunes(author, 80)
+				return lm
+			}
+		}
+	}
+
+	if plain := search.ExtractPlainText(json.RawMessage(rawContent), nil); plain != "" {
+		lm.Preview = truncatePreviewRunes(plain, 80)
+	}
+	return lm
+}
+
+// 仅折叠换行/制表符/ASCII空格，保留蒙古文 U+202F 与 FVS/MVS 变体选择符
+func truncatePreviewRunes(s string, maxRunes int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' || r == ' ' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	cleaned := strings.Trim(b.String(), " ")
+	runes := []rune(cleaned)
+	if len(runes) <= maxRunes {
+		return cleaned
+	}
+	return string(runes[:maxRunes]) + "…"
 }
 
 // ListMembers returns all active members of a conversation after verifying caller access.
