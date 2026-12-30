@@ -50,10 +50,10 @@ export function useVoiceHoldGesture(options: UseVoiceHoldGestureOptions) {
 
   const isActive = computed(() => gestureMode.value !== 'idle');
   const cancelProgress = computed(() =>
-    Math.max(0, Math.min(1, -slideX.value / CANCEL_THRESHOLD_PX)),
+    Math.max(0, Math.min(1, -slideY.value / CANCEL_THRESHOLD_PX)),
   );
   const lockProgress = computed(() =>
-    Math.max(0, Math.min(1, -slideY.value / LOCK_THRESHOLD_PX)),
+    Math.max(0, Math.min(1, -slideX.value / LOCK_THRESHOLD_PX)),
   );
   const isNearLimit = computed(
     () => recorder.state.value === 'recording' && recorder.remainingSec.value <= 10,
@@ -120,7 +120,7 @@ export function useVoiceHoldGesture(options: UseVoiceHoldGestureOptions) {
       return;
     }
 
-    // Touch / pen: Hold-to-Talk with slide-left cancel and slide-up lock
+    // Touch / pen: Hold-to-Talk with slide-up cancel and slide-left lock
     const target = e.currentTarget as HTMLElement | null;
     try {
       target?.setPointerCapture?.(e.pointerId);
@@ -190,12 +190,12 @@ export function useVoiceHoldGesture(options: UseVoiceHoldGestureOptions) {
     const dx = Math.min(0, e.clientX - startX);
     const dy = Math.min(0, e.clientY - startY);
 
-    // Dominant axis lock prevents accidental lock while sliding left to cancel
-    if (Math.abs(dx) >= Math.abs(dy)) {
-      slideX.value = Math.max(-120, dx);
-      slideY.value = 0;
+    // 主轴锁定：上滑取消，左滑锁定免提
+    if (Math.abs(dy) >= Math.abs(dx)) {
+      slideY.value = Math.max(-120, dy);
+      slideX.value = 0;
 
-      const wantCancel = -slideX.value >= CANCEL_THRESHOLD_PX;
+      const wantCancel = -slideY.value >= CANCEL_THRESHOLD_PX;
       if (wantCancel && gestureMode.value !== 'cancelling') {
         gestureMode.value = 'cancelling';
         vibrate(20);
@@ -203,13 +203,13 @@ export function useVoiceHoldGesture(options: UseVoiceHoldGestureOptions) {
         gestureMode.value = 'holding';
       }
     } else {
-      slideY.value = Math.max(-110, dy);
-      slideX.value = 0;
+      slideX.value = Math.max(-110, dx);
+      slideY.value = 0;
 
       if (gestureMode.value === 'cancelling') {
         gestureMode.value = 'holding';
       }
-      if (-slideY.value >= LOCK_THRESHOLD_PX) {
+      if (-slideX.value >= LOCK_THRESHOLD_PX) {
         gestureMode.value = 'locked';
         resetPointer();
         vibrate([12, 30, 12]);

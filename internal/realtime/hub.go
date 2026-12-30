@@ -391,6 +391,7 @@ func (h *Hub) handleInbound(c *Client, raw []byte) {
 				"conversation_id":   msg.ConversationID,
 				"sequence":          msg.Sequence,
 				"client_message_id": msg.ClientMessageID,
+				"attachments":       msg.Attachments,
 			},
 		})
 

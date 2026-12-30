@@ -314,7 +314,7 @@ export function useMessaging(options: MessagingClientOptions) {
             message_type: item.message_type,
             content: item.content,
             reply_to: item.reply_to,
-            attachments: item.attachments,
+            attachments: ack.attachments?.length ? ack.attachments : item.attachments,
             created_at: item.created_at,
             edited_at: null,
             deleted_at: null,

@@ -1,4 +1,5 @@
 import type {
+  Attachment,
   AttachmentGrant,
   AuthzTokenRequest,
   Conversation,
@@ -45,7 +46,12 @@ export interface MessagingEventMap {
 }
 
 interface PendingAck {
-  resolve: (ack: { message_id: string; conversation_id: string; sequence: number }) => void;
+  resolve: (ack: {
+    message_id: string;
+    conversation_id: string;
+    sequence: number;
+    attachments?: Attachment[];
+  }) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -218,6 +224,7 @@ export class MessagingClient {
           conversation_id: string;
           sequence: number;
           client_message_id?: string;
+          attachments?: Attachment[];
         };
         if (ack.client_message_id) {
           const pending = this.pendingAcks.get(ack.client_message_id);
@@ -543,7 +550,12 @@ export class MessagingClient {
   /**
    * Sends via WebSocket when connected; falls back to REST with the same client_message_id for idempotency.
    */
-  async sendMessage(payload: SendMessagePayload): Promise<{ message_id: string; conversation_id: string; sequence: number }> {
+  async sendMessage(payload: SendMessagePayload): Promise<{
+    message_id: string;
+    conversation_id: string;
+    sequence: number;
+    attachments?: Attachment[];
+  }> {
     const authz = await this.resolveAuthz({
       action: 'message.send',
       conversationId: payload.conversation_id,
@@ -579,6 +591,7 @@ export class MessagingClient {
       message_id: msg.message_id,
       conversation_id: msg.conversation_id,
       sequence: msg.sequence,
+      attachments: msg.attachments,
     };
   }
 
@@ -592,7 +605,12 @@ export class MessagingClient {
       attachments: SendMessagePayload['attachments'];
     },
     authzToken?: string,
-  ): Promise<{ message_id: string; conversation_id: string; sequence: number }> {
+  ): Promise<{
+    message_id: string;
+    conversation_id: string;
+    sequence: number;
+    attachments?: Attachment[];
+  }> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingAcks.delete(body.client_message_id);
